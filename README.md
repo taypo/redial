@@ -1,154 +1,217 @@
 # redial
 
-[![Build Status](https://img.shields.io/pypi/pyversions/redial.svg)](https://pypi.org/project/redial/)
+[![CI](https://github.com/taypo/redial/actions/workflows/ci.yml/badge.svg)](https://github.com/taypo/redial/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/taypo/redial)](https://github.com/taypo/redial/releases)
 [![License](https://img.shields.io/github/license/taypo/redial)](LICENSE)
-[![Version](https://img.shields.io/pypi/v/redial)](https://pypi.org/project/redial/)
 
-redial is a simple shell application that manages your SSH sessions on Unix terminal.
+redial is a terminal SSH connection manager. Keep your hosts in folders, find
+one in a few keystrokes, press Enter, and you are in. Hosts are stored in a
+plain ssh_config file that ssh itself can read.
 
-![redial](https://github.com/taypo/redial/blob/master/doc/redial.png?raw=true)
+![redial](docs/images/tree.png)
 
-## What's New
+- **Folders**, nested as deep as you like, with folder defaults (`User`,
+  `ProxyJump`, `IdentityFile`...) that every host below inherits.
+- **Fuzzy search** over names, folders, users and addresses.
+- **Remembers where you were**: the cursor stays on the last host you
+  connected to, even when the session drops.
+- **Your `~/.ssh/config` hosts** show up too, read-only.
+- **Copy** `user@host` or a plain ssh command that works without redial.
+- **Copy your public key** to a host, and **browse its files** with
+  Midnight Commander (or sftp).
+- **Sync** your hosts between machines through a private git repository.
+- **A CLI** for scripts and coding agents: `list --json`, `add`, `rm`, shell
+  completion, `redial <query>` to connect directly.
+- One static binary for Linux, macOS and FreeBSD.
 
-### 0.7 (19.12.2019)
-- Basic support for adding ssh keys to connections
-- Dynamic, Local and Remote port forwarding settings (only one of each can be defined for now)
-- UI state is restored at startup. Redial now remembers last selected connection and folder expanded/collapsed states
+## Install
 
-## Installation
+**Homebrew** (macOS):
 
-### Requirements
-- Python 3 or later to run redial.
-- [mc (Midnight Commander)](https://midnight-commander.org/) to use `F5 (Browse)` feature.
-
-### Stable Version
-
-#### Installing via pip
-
-We recommend installing redial via pip:
-
-```bash
-pip3 install redial
-``` 
-
-### Latest Version
-
-#### Installing from Git
-
-You can install the latest version from Git:
-
-```bash
-pip3 install git+https://github.com/taypo/redial.git
+```sh
+brew tap taypo/redial https://github.com/taypo/redial
+brew install --cask taypo/redial/redial
 ```
 
-### Docker
+**Script** (Linux, macOS, FreeBSD), installs to `~/.local/bin`:
 
-[Dockerfile](Dockerfile) is provided. 
+```sh
+curl -fsSL https://raw.githubusercontent.com/taypo/redial/master/install.sh | sh
+```
 
-#### Build Dockerfile:
+**Packages**: `.deb`, `.rpm` and `.apk` files are on the
+[releases page](https://github.com/taypo/redial/releases):
 
-```bash
+```sh
+sudo apt install ./redial_*_amd64.deb     # Debian, Ubuntu
+sudo dnf install ./redial-*.x86_64.rpm    # Fedora, RHEL
+sudo apk add --allow-untrusted ./redial_*_x86_64.apk   # Alpine
+```
+
+**Go**:
+
+```sh
+go install github.com/taypo/redial/cmd/redial@latest
+```
+
+[Midnight Commander](https://midnight-commander.org/) (`mc`) is optional; the
+browse key uses it when it is installed and falls back to `sftp`.
+
+### Coming from redial 0.x (pip)
+
+Your hosts need nothing: redial 1.0 reads the same
+`~/.config/redial/sessions` file and moves its state file by itself. The
+install script removes the old pip package (set `REDIAL_KEEP_PIP=1` to keep
+it), and if an old `redial` is still on your `PATH`, the app offers to remove
+it the first time it starts.
+
+## Use
+
+Run `redial`. The keys are shown at the bottom; `?` lists them all.
+
+| Key | Action |
+|---|---|
+| `Enter` | Connect, or open/close a folder |
+| `/` | Search |
+| `a` `F7` | Add a host |
+| `D` | Duplicate a host (same settings, next number: `api-1` → `api-2`) |
+| `e` `F9` | Edit a host, or a folder's defaults |
+| `E` | Edit the host's block in `$EDITOR` |
+| `r` | Rename |
+| `n` `F6` | New folder |
+| `d` `F8` | Remove |
+| `K` `J` | Move up / down (also Ctrl/Alt + arrows) |
+| `y` | Copy `user@host` |
+| `Y` | Copy an ssh command that works without redial |
+| `c` `F3` | Copy a public key to the host |
+| `b` `F5` | Browse files (mc or sftp) |
+| `s` | Sync now |
+| `q` | Quit |
+
+Adding a host asks for the basics; the rest (IdentityFile, ProxyJump,
+ForwardAgent, port forwards, RemoteCommand, X11) is under **Advanced**, and any
+other ssh option can go in the free-form box.
+
+![Add host](docs/images/add.png)
+
+![Search](docs/images/search.png)
+
+### From the shell
+
+```sh
+redial web            # connect when one host matches "web", else open the search
+redial list           # hosts with user@host[:port]
+redial list --json    # everything, including a plain ssh command per host
+redial add work/web-3 --hostname 10.0.0.3 --user deploy -o ProxyJump=bastion
+redial rm work/web-3
+redial rm -r work/old # a folder and all its hosts
+```
+
+Tab completion of host names:
+
+```sh
+source <(redial completion zsh)          # in ~/.zshrc
+source <(redial completion bash)         # in ~/.bashrc
+redial completion fish | source          # in ~/.config/fish/config.fish
+```
+
+## Hosts file
+
+Hosts live in `~/.config/redial/sessions` (`$XDG_CONFIG_HOME` is honoured), in
+ssh_config format. A folder is part of the host name, and a `Host folder/*`
+block holds defaults for everything in that folder:
+
+```
+Host acme/prod/*
+    User deploy
+    ProxyJump bastion.acme.example.com
+
+Host acme/prod/api-1
+    HostName 203.0.113.11
+```
+
+redial keeps the file as you wrote it: a change touches only the block it
+is about, so comments, order and indentation elsewhere survive and editing
+by hand is fine. When a host sets an option itself, that wins; otherwise the
+nearest folder's default applies. Options above the first `Host` line and
+`Match` blocks are kept but not applied.
+
+redial connects with your system `ssh`, passing the host's options with `-o`,
+so your `~/.ssh/config`, keys and agent all work as usual. To use the hosts
+with plain ssh as well, add `Include ~/.config/redial/sessions` at the top of
+`~/.ssh/config`; ssh then takes the first value it finds in file order,
+rather than the nearest folder's.
+
+## Sync between machines
+
+Keep the hosts file in a **private** git repository:
+
+```sh
+redial sync init git@github.com:you/redial-hosts.git
+```
+
+If the repository is empty, your file is pushed to it; if it already has
+hosts, they are used and your previous file is kept as a backup. From then on
+redial pulls when it starts and commits and pushes after every change, in the
+background. `s` in the app, or `redial sync`, syncs right away. When two
+machines change the same lines, redial keeps your file and tells you where to
+resolve it. It uses your system `git`, so your ssh keys and credential helpers
+apply.
+
+## Coding agents
+
+redial ships a skill that teaches coding agents (Claude Code, Codex, Cursor,
+GitHub Copilot, Gemini CLI) to look up, add and remove hosts with the CLI,
+without ever starting an interactive session:
+
+```sh
+redial agent install
+```
+
+It goes to `~/.agents/skills/redial`, and to `~/.claude/skills/redial` when
+you use Claude Code. Running it again after an upgrade updates it; files you
+edited are left alone. `redial agent status` and `redial agent uninstall` do
+what they say. The skill is also in [`skills/redial`](skills/redial) for
+`gh skill install taypo/redial redial` or `npx skills add taypo/redial`.
+
+## Configuration
+
+`~/.config/redial/config.toml` is optional:
+
+```toml
+# What b / F5 runs. Placeholders: {name} {host} {user} {user@} {port} {:port}
+browse_command = "mc . sh://{user@}{host}{:port}"
+
+# Set by redial sync init.
+sync = "git@github.com:you/redial-hosts.git"
+```
+
+State (the selected host, collapsed folders) is kept in
+`~/.local/state/redial/state.json`.
+
+## Docker
+
+There is no published image; the [Dockerfile](Dockerfile) builds one from
+the source:
+
+```sh
 docker build -t redial .
-```
-
-#### Run redial in Docker Container
-
-```bash
-docker run -it --rm redial:latest redial
-```
-
-## Features
-- [x] Manage your connections in folders/groups
-- [x] Open a file manager to your remote host (Midnight Commander should be installed)
-- [x] Edit/Move/Delete connection
-- [x] Copy SSH Key to remote host
-
-More features coming soon..
-
-### Connect to SSH Session (ENTER)
-
-Press `ENTER` to connect a SSH session.
-
-![connect_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/connect.gif)
-
-### Add Folder (F6)
-
-Press `F6` or click `F6 New Folder` to add a folder. There must be at least
-one connection under the folder. 
-
-![add_folder_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/add_folder.gif)
-
-### Add Connection (F7)
-
-Press `F7` or click `F7 New Conn.` to add a ssh connection. 
-
-![add_conn_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/add_connection.gif)
-
-### Browse over mc (F5)
-
-Press `F5` or click `F5 Browse` to open mc (Midnight Commander) session. 
-
-![mc_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/mc.gif)
-
-### Remove Connection (F8)
-
-Press `F8` or click `F8 Remove` to remove a session. 
-
-![remove_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/remove.gif)
-
-### Edit Connection (F9)
-
-Press `F9` or click `F9 Edit` to edit a session. 
-
-![edit_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/edit.gif)
-
-
-### Move sessions and folders
-
-Press `CTRL` and `up/down` keys to move session or folder. **For macOS users:** Use `ALT` and `up/down` keys.
-
-![move_gif](https://raw.githubusercontent.com/taypo/redial/master/doc/move.gif)
-
-## Notes
-
-Configuration file is stored in `~/.config/redial/sessions`. File format
-is same as the [SSH config](https://man.openbsd.org/ssh_config) file. Configuration file can be included in
-SSH config file with the following way (Make sure that `~/.ssh/config` file exists): 
-
-```bash
-sed -i -e '1iInclude ~/.config/redial/sessions' ~/.ssh/config
+docker run -it --rm -v ~/.config/redial:/root/.config/redial -v ~/.ssh:/root/.ssh:ro redial
 ```
 
 ## Platforms
 
-- Linux
-- macOS
-
-Windows is currently not supported.
+Linux, macOS and FreeBSD, on amd64 and arm64. Windows is not supported.
 
 ## Development
 
-To set up a local development environment:
-
-```bash
-git clone https://github.com/taypo/redial.git
-cd redial
-python3 -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install -e .
+```sh
+go build ./cmd/redial
+go test -race ./...
+golangci-lint run ./...
 ```
 
-Run redial:
-
-```bash
-redial
-```
-
-Or run directly as a module:
-
-```bash
-python -m redial
-```
+Releases are cut by release-please and built by GoReleaser in GitHub Actions.
 
 ## License
 

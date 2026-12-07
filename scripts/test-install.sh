@@ -1,0 +1,73 @@
+#!/bin/sh
+# Tests install.sh against archives built by goreleaser (dist/), served from
+# a local web server, with a fake pip-installed redial 0.x on PATH.
+#
+#   ./scripts/test-install.sh dist
+set -eu
+
+dist=$(cd "${1:?usage: test-install.sh <goreleaser dist dir>}" && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+cleanup() { [ -n "${server:-}" ] && kill "$server" 2>/dev/null; rm -rf "$tmp"; }
+trap cleanup EXIT INT TERM
+
+case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; FreeBSD) os=freebsd ;; esac
+case "$(uname -m)" in x86_64 | amd64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; esac
+
+# Lay the archive out as a release: <base>/<tag>/<file>.
+tag=v0.0.0-test
+mkdir -p "$tmp/www/$tag"
+src=$(find "$dist" -maxdepth 1 -name "redial_*_${os}_${arch}.tar.gz" | head -n 1)
+cp "$src" "$tmp/www/$tag/redial_0.0.0-test_${os}_${arch}.tar.gz"
+(cd "$tmp/www/$tag" && { sha256sum ./*.tar.gz 2>/dev/null || shasum -a 256 ./*.tar.gz; } | sed 's| \./| |' > checksums.txt)
+
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -m http.server "$port" --bind 127.0.0.1 --directory "$tmp/www" >/dev/null 2>&1 &
+server=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fs "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.3; done
+
+# A fake redial 0.x: its python records how it was called.
+mkdir -p "$tmp/pip" "$tmp/py"
+cat > "$tmp/py/python3" <<PY
+#!/bin/sh
+echo "\$@" > "$tmp/pip-called"
+rm -f "$tmp/pip/redial"
+PY
+chmod +x "$tmp/py/python3"
+cat > "$tmp/pip/redial" <<PY
+#!$tmp/py/python3
+# -*- coding: utf-8 -*-
+import sys
+from redial.__main__ import main
+PY
+chmod +x "$tmp/pip/redial"
+
+# The install sees only the fake pip directory and a directory of links to
+# the tools it needs, never the caller's PATH, the system bin directories or
+# HOME: install.sh removes every pip redial it finds on PATH, and a machine
+# running this test may have a real one, even in /usr/bin.
+mkdir -p "$tmp/tools"
+for t in sh curl tar gzip uname mktemp rm awk sha256sum shasum perl head grep mkdir install chmod cp mv cat sed tr basename dirname env; do
+	p=$(command -v "$t" 2>/dev/null) || continue
+	case $p in /*) ln -s "$p" "$tmp/tools/$t" ;; esac
+done
+sandbox_path="$tmp/pip:$tmp/tools"
+# Run it under dash when there is one: it is Ubuntu's sh and the strictest
+# about set -u, so an unset variable fails here and not on a user's machine.
+runner=$(command -v dash 2>/dev/null || command -v sh)
+env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/bin" \
+	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh"
+
+"$tmp/bin/redial" --version | grep -q '^redial ' || { echo "FAIL: installed binary does not run"; exit 1; }
+grep -q -- '-m pip uninstall -y redial' "$tmp/pip-called" || { echo "FAIL: pip version not removed"; exit 1; }
+
+# A bad checksum must stop the install.
+echo "0000  redial_0.0.0-test_${os}_${arch}.tar.gz" > "$tmp/www/$tag/checksums.txt"
+if env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/bin2" \
+	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" 2>/dev/null; then
+	echo "FAIL: installed despite a checksum mismatch"
+	exit 1
+fi
+[ ! -e "$tmp/bin2/redial" ] || { echo "FAIL: binary written despite a checksum mismatch"; exit 1; }
+
+echo "install.sh: ok"
