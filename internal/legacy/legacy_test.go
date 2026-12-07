@@ -40,8 +40,11 @@ func TestFindAndUninstall(t *testing.T) {
 	write(t, filepath.Join(otherDir, "redial"), "#!/bin/sh\necho not ours\n", 0o755)
 	envDir := filepath.Join(root, "env")
 	write(t, filepath.Join(envDir, "redial"), strings.Replace(pipScript, "%s", "/usr/bin/env python3", 1), 0o755)
+	// redial 1.0 from PyPI: the wheel puts the binary itself in bin.
+	wheelDir := filepath.Join(root, "venv", "bin")
+	write(t, filepath.Join(wheelDir, "redial"), "\x7fELF another binary", 0o755)
 
-	path := strings.Join([]string{goDir, pipDir, otherDir, envDir, pipDir, ""}, string(os.PathListSeparator))
+	path := strings.Join([]string{goDir, pipDir, wheelDir, otherDir, envDir, pipDir, ""}, string(os.PathListSeparator))
 	found := Find(path, self)
 	if len(found) != 2 {
 		t.Fatalf("found %+v", found)

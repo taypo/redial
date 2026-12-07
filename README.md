@@ -39,6 +39,13 @@ brew install --cask taypo/redial/redial
 curl -fsSL https://raw.githubusercontent.com/taypo/redial/master/install.sh | sh
 ```
 
+**pip** (Linux, macOS): the package holds the same binary, with no Python
+code:
+
+```sh
+pipx install redial      # or: uv tool install redial, pip install redial
+```
+
 **Packages**: `.deb`, `.rpm` and `.apk` files are on the
 [releases page](https://github.com/taypo/redial/releases):
 
@@ -60,10 +67,13 @@ browse key uses it when it is installed and falls back to `sftp`.
 ### Coming from redial 0.x (pip)
 
 Your hosts need nothing: redial 1.0 reads the same
-`~/.config/redial/sessions` file and moves its state file by itself. The
-install script removes the old pip package (set `REDIAL_KEEP_PIP=1` to keep
-it), and if an old `redial` is still on your `PATH`, the app offers to remove
-it the first time it starts.
+`~/.config/redial/sessions` file and moves its state file by itself.
+
+To stay with pip, upgrade as usual: `pip install -U redial` or
+`pipx upgrade redial` replaces 0.x with 1.0. To switch to another way of
+installing, the install script removes the old pip package (set
+`REDIAL_KEEP_PIP=1` to keep it), and if an old `redial` is still on your
+`PATH`, the app offers to remove it the first time it starts.
 
 ## Use
 

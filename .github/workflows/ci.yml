@@ -59,3 +59,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Test install.sh against the built archives
         run: ./scripts/test-install.sh dist
+      - name: Build the PyPI wheels and install one with pip
+        run: |
+          go run ./scripts/wheel -version 0.0.0.dev0
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/wheels/*manylinux_2_17_x86_64*.whl
+          "$RUNNER_TEMP/venv/bin/redial" version
+          file "$RUNNER_TEMP/venv/bin/redial" | grep -q ELF

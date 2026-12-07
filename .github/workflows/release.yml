@@ -2,7 +2,8 @@ name: Release
 
 # release-please keeps a "chore(master): release x.y.z" pull request open
 # with the next version and changelog. Merging it tags the release, and the
-# goreleaser job below publishes the archives, packages and Homebrew cask.
+# goreleaser job below publishes the archives, packages and Homebrew cask;
+# the pypi job then puts the same binaries on PyPI as wheels.
 # goreleaser runs here, not on a tag push, because a tag pushed with
 # GITHUB_TOKEN does not start other workflows.
 
@@ -45,3 +46,29 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the PyPI wheels from the release binaries
+        run: go run ./scripts/wheel
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels
+          path: dist/wheels/*.whl
+          if-no-files-found: error
+
+  # Publishes with PyPI trusted publishing: the redial project on PyPI trusts
+  # this workflow and the "pypi" environment, so no token is stored here.
+  pypi:
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/redial/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels
+          path: wheels
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels/
