@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/taypo/redial/internal/importer"
 	"github.com/taypo/redial/internal/session"
 	"github.com/taypo/redial/internal/sshconfig"
 )
@@ -186,15 +187,23 @@ func newHostForm(editing *session.Node, folder string) *hostForm {
 }
 
 // newCopyForm opens the add form filled from a read-only host, so it can be
-// copied into the sessions file.
-func newCopyForm(n *session.Node) *hostForm {
+// copied into the sessions file. With the user's ssh config at hand, the
+// form gets what ssh resolves for the name, as redial import does: the
+// settings of the wildcard blocks that match it too, since under a folder
+// the name no longer matches them.
+func newCopyForm(n *session.Node, user *importer.Config) *hostForm {
 	f := newForm(addHost, nil)
 	f.title = "Copy " + n.Name + " into redial"
 	f.inputs[0].SetValue(n.Name)
-	dirs := n.Block.Directives()
-	if n.Block.Get("HostName") == "" {
-		// ssh used the alias as the host name.
-		dirs = append([]sshconfig.DirectiveKV{{Key: "HostName", Value: n.Name}}, dirs...)
+	var dirs []sshconfig.DirectiveKV
+	if user.HasName(n.Name) {
+		dirs = importer.ForName(user, n.Name).Directives()
+	} else {
+		dirs = n.Block.Directives()
+		if n.Block.Get("HostName") == "" {
+			// ssh used the alias as the host name.
+			dirs = append([]sshconfig.DirectiveKV{{Key: "HostName", Value: n.Name}}, dirs...)
+		}
 	}
 	f.fill(dirs)
 	f.advanced = f.hasAdvanced()

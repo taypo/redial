@@ -473,3 +473,15 @@ func existingEndpoints(s *session.Sessions) endpointSet {
 	}
 	return out
 }
+
+// ForName resolves one name of the user's ~/.ssh/config as FromConfig
+// would: what the copy action offers for a host it shows read-only.
+func ForName(user *Config, name string) Candidate {
+	opts, matchSkipped := user.resolve(name, true)
+	c := finish(name, name, opts, "")
+	c.Trusted = true
+	if matchSkipped {
+		c.Warnings = append(c.Warnings, "Match blocks in "+tilde(user.Path, user.home)+" were not evaluated and may change its settings")
+	}
+	return c
+}
