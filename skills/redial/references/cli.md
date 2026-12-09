@@ -69,9 +69,10 @@ Without `--apply` it only prints the plan and does not sync. FILE defaults to
 is the top level). `--host` takes ssh-style patterns (`*`, `?`, `!`),
 matched without case; repeat it for several. Each host's settings are what
 ssh resolves for the name (first value wins; `IdentityFile`, forwards and
-`SendEnv` add up); from `~/.ssh/config`, a value that `Host *` decides is
-left to ssh. known_hosts names are resolved against `~/.ssh/config` unless
-`--no-ssh-config`.
+`SendEnv` add up; Host patterns match case and all, as in ssh); from
+`~/.ssh/config`, a value that `Host *` decides is left to ssh unless the
+target folder sets the same thing. known_hosts names are resolved against
+`~/.ssh/config` unless `--no-ssh-config`; a port in the entry wins.
 
 `--json` prints `{source, into, applied, items, notes, summary}`. Each item
 has `name` (in the source), `path` (in redial), `action`, `reason`,
@@ -85,11 +86,12 @@ as, own or from the folder; empty means the local login), `from`, `options`
 | `present` | Already in redial with the same settings |
 | `name-taken` | The name holds another host; `--rename` gives `name-2` |
 | `duplicate` | A redial host reaches the same HostName, port and user; `--include-duplicates` imports it anyway |
-| `commands` | From another file and runs a command; needs `--allow-commands` |
-| `invalid` | A name or setting redial cannot hold |
+| `commands` | From another file and runs a program or loads a library (`ProxyCommand`, `PKCS11Provider`...); needs `--allow-commands` |
+| `invalid` | A name or setting redial cannot hold, an option this ssh does not know, or settings `-o` cannot pass on |
 
 Existing hosts are never changed. Exit status 2 when an item is neither
-`add` nor `present`.
+`add` nor `present`, or when lines of the file were skipped (hashed
+known_hosts names...).
 
 ## sync
 

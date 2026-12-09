@@ -86,10 +86,24 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 && args[0] == "agent" {
 		return agentCmd(args[1:], a)
 	}
+	// Import's arguments are read before anything else happens, so a bad
+	// one reads and changes nothing.
+	var imp importFlags
+	if len(args) > 0 && args[0] == "import" {
+		var err error
+		imp, err = parseImport(args[1:])
+		if errors.Is(err, errImportHelp) {
+			fmt.Fprintln(stdout, importUsage)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 	cfg, cfgErr := config.Load(paths.Config())
 	// A command that writes pulls first; an import preview writes nothing
 	// and does not sync.
-	writes := len(args) > 0 && (args[0] == "add" || args[0] == "rm" || args[0] == "import" && hasArg(args[1:], "--apply"))
+	writes := len(args) > 0 && (args[0] == "add" || args[0] == "rm" || args[0] == "import" && imp.apply)
 	if writes && cfgErr == nil {
 		r, err := openSync(cfg)
 		if err != nil {
@@ -115,7 +129,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		case "rm":
 			return a.rm(args[1:])
 		case "import":
-			return a.importCmd(args[1:])
+			return a.runImport(imp)
 		case "completion":
 			return a.completion(args[1:])
 		case "__complete":
@@ -172,16 +186,4 @@ func (a *app) tui(query string, cfg config.Config) error {
 		fmt.Fprintln(a.err, "redial: sync did not finish; it will push next time")
 	}
 	return err
-}
-
-func hasArg(args []string, want string) bool {
-	for _, a := range args {
-		if a == "--" {
-			return false
-		}
-		if a == want {
-			return true
-		}
-	}
-	return false
 }

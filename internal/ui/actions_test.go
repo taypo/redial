@@ -268,6 +268,26 @@ func TestCopyResolvesLikeImport(t *testing.T) {
 	}
 }
 
+func TestCopyKeepsRequestTTY(t *testing.T) {
+	m, _ := newModel(t, state.State{})
+	cfg := "Host *\n\tProxyJump j1\nHost box\n\tHostName 192.0.2.40\n\tProxyCommand nc %h %p\n\tRemoteCommand tmux attach\n"
+	os.MkdirAll(filepath.Join(m.home, ".ssh"), 0o700)
+	os.WriteFile(filepath.Join(m.home, ".ssh", "config"), []byte(cfg), 0o600)
+	ext := sshconfigParse(cfg)
+	m.s.SetExternal([]session.External{{Name: "box", Block: ext.Find("box")}})
+	m.refresh()
+	m.selectPath("ssh config/box")
+	press(m, "e")
+	m.overlay.(*hostForm).inputs[0].SetValue("copied/box")
+	press(m, "enter")
+	got := fileContent(t, m)
+	// ProxyJump from Host * wins over the later ProxyCommand, as in ssh;
+	// RequestTTY stays auto rather than the yes the form adds.
+	if strings.Contains(got, "ProxyCommand") || !strings.Contains(got, "RemoteCommand tmux attach") || !strings.Contains(got, "RequestTTY auto") {
+		t.Fatalf("file:\n%s", got)
+	}
+}
+
 func TestMoveKeys(t *testing.T) {
 	m, _ := newModel(t, state.State{Selected: "work/azure/gw-1"})
 	press(m, "K")

@@ -133,15 +133,17 @@ redial import ssh-config team.conf --host 'web*' --apply
 An import shows what it would do and writes nothing until `--apply`. Each
 name gets the settings ssh would use for it, including those of wildcard
 blocks such as `Host *.corp`, so it connects the same way from its new
-folder; `Host *` stays in `~/.ssh/config`, which ssh still reads. A
+folder; what `Host *` decides stays in `~/.ssh/config`, which ssh still
+reads, unless the target folder sets the same thing. A
 known_hosts name is resolved against `~/.ssh/config` the same way
 (`--no-ssh-config` takes addresses only); hashed names and patterns are
 skipped and counted. A host is skipped, never overwritten, when its name is
 taken (`--rename` picks `name-2`) or a redial host already reaches its
-address (`--include-duplicates`). Hosts from another file that run a command
-(`ProxyCommand`, `LocalCommand`...) need `--allow-commands`. Running the same
-import again adds nothing. `--json` prints the plan; the exit status is 2
-when a host was skipped for a reason other than being there already.
+address (`--include-duplicates`). Hosts from another file that run a program
+or load a library (`ProxyCommand`, `LocalCommand`, `PKCS11Provider`...) need
+`--allow-commands`. Running the same import again adds nothing. `--json`
+prints the plan; the exit status is 2 when a host or a line of the file was
+skipped for a reason other than being there already.
 `i` in the TUI does the same with a list to tick.
 
 Tab completion of host names:

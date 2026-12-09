@@ -2,8 +2,11 @@ package importer
 
 import (
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode"
 
 	"github.com/taypo/redial/internal/session"
 	"github.com/taypo/redial/internal/sshconfig"
@@ -16,7 +19,13 @@ type Candidate struct {
 	From     string // where the name was found, file:line
 	Options  []Option
 	Warnings []string
-	// Commands are the keys that run a command (ProxyCommand...).
+	// Deferred are values ~/.ssh/config gives every host (Host *) that win
+	// for this name: ssh still applies them, so they are not written,
+	// unless the target folder sets the same thing and would overrule them.
+	Deferred []Option
+	// Conflict says why the settings cannot be passed on as they are.
+	Conflict string
+	// Commands are the keys that run a program (ProxyCommand...).
 	Commands []string
 	// Trusted is set for hosts from the user's own ~/.ssh/config, whose
 	// commands already run when they connect.
@@ -36,13 +45,19 @@ func (c Candidate) Directives() []sshconfig.DirectiveKV {
 }
 
 // Get returns the first value of key, unquoted.
-func (c Candidate) Get(key string) string {
-	for _, o := range c.Options {
+func (c Candidate) Get(key string) string { return get(c.Options, key) }
+
+func get(opts []Option, key string) string {
+	for _, o := range opts {
 		if strings.EqualFold(o.Key, key) {
 			return unquote(o.Value)
 		}
 	}
 	return ""
+}
+
+func matchWarning(c *Config) string {
+	return "Match blocks in " + tilde(c.Path, c.home) + " were not evaluated and may change its settings"
 }
 
 // FromConfig makes a candidate of every concrete name in c. trusted marks
@@ -52,11 +67,12 @@ func (c Candidate) Get(key string) string {
 func FromConfig(c *Config, trusted bool, user *Config) []Candidate {
 	var out []Candidate
 	for _, n := range c.Names() {
-		opts, matchSkipped := c.resolve(n.Name, trusted)
-		cand := finish(n.Name, n.Name, opts, n.From)
+		r := c.resolve(n.Name, trusted)
+		cand := finish(n.Name, n.Name, r.opts, n.From)
+		cand.Deferred, cand.Conflict = r.deferred, r.conflict
 		cand.Trusted = trusted
-		if matchSkipped {
-			cand.Warnings = append(cand.Warnings, "Match blocks in "+tilde(c.Path, c.home)+" were not evaluated and may change its settings")
+		if r.matchSkipped {
+			cand.Warnings = append(cand.Warnings, matchWarning(c))
 		}
 		if !trusted {
 			w := jumpWarnings(cand, c, user)
@@ -68,67 +84,84 @@ func FromConfig(c *Config, trusted bool, user *Config) []Candidate {
 	return out
 }
 
+// ForName resolves one name of the user's ~/.ssh/config as FromConfig
+// would: what the copy action offers for a host it shows read-only.
+func ForName(user *Config, name string) Candidate {
+	r := user.resolve(name, true)
+	c := finish(name, name, r.opts, "")
+	c.Deferred, c.Conflict = r.deferred, r.conflict
+	c.Trusted = true
+	if r.matchSkipped {
+		c.Warnings = append(c.Warnings, matchWarning(user))
+	}
+	return c
+}
+
 // FromKnownHosts makes a candidate of every endpoint. With user (the user's
 // ~/.ssh/config), each name gets the settings ssh would use for it, such as
 // the User and ProxyJump of a "Host *.corp" block: imported under a folder,
-// the name no longer matches those patterns.
+// the name no longer matches those patterns. A port in the entry wins over
+// the config's, as ssh -p would.
 func FromKnownHosts(k *KnownHosts, user *Config, home string) []Candidate {
 	var out []Candidate
 	for _, e := range k.Endpoints {
-		var opts []Option
-		matchSkipped := false
+		var r resolved
 		if user != nil {
-			opts, matchSkipped = user.resolve(e.Host, true)
+			r = user.resolve(e.Host, true)
 		}
 		name := e.Host
+		from := fmt.Sprintf("%s:%d", tilde(k.Path, home), e.Line)
 		if e.Port != "" {
 			name = e.Host + ":" + e.Port
+			r.opts = without(r.opts, "Port")
+			r.deferred = without(r.deferred, "Port")
+			r.opts = append(r.opts, Option{DirectiveKV: sshconfig.DirectiveKV{Key: "Port", Value: e.Port}, From: from})
 		}
-		from := fmt.Sprintf("%s:%d", tilde(k.Path, home), e.Line)
-		if e.Port != "" && !has(opts, "Port") {
-			opts = append(opts, Option{DirectiveKV: sshconfig.DirectiveKV{Key: "Port", Value: e.Port}, From: from})
-		}
-		cand := finish(name, e.Host, opts, from)
+		cand := finish(name, e.Host, r.opts, from)
+		cand.Deferred, cand.Conflict = r.deferred, r.conflict
 		cand.Trusted = true
-		if matchSkipped {
-			cand.Warnings = append(cand.Warnings, "Match blocks in "+tilde(user.Path, home)+" were not evaluated and may change its settings")
+		if r.matchSkipped {
+			cand.Warnings = append(cand.Warnings, matchWarning(user))
 		}
 		out = append(out, cand)
 	}
 	return out
 }
 
-// finish puts HostName, User and Port first and makes HostName concrete:
-// redial gives ssh the full redial name, so the old name no longer reaches
-// the host by itself, and %h in HostName would expand to the redial name.
-func finish(name, host string, opts []Option, from string) Candidate {
-	c := Candidate{Name: name, From: from}
-	var hostName *Option
-	for i := range opts {
-		if strings.EqualFold(opts[i].Key, "HostName") {
-			hostName = &opts[i]
-			break
+func without(opts []Option, key string) []Option {
+	var out []Option
+	for _, o := range opts {
+		if !strings.EqualFold(o.Key, key) {
+			out = append(out, o)
 		}
 	}
-	first := []Option{}
-	if hostName == nil {
-		first = append(first, Option{DirectiveKV: sshconfig.DirectiveKV{Key: "HostName", Value: sshconfig.Quote(escapePercent(host))}, From: from})
-	} else {
-		h := *hostName
-		h.Value = expandHostName(h.Value, host)
-		first = append(first, h)
+	return out
+}
+
+// finish puts HostName, User, Port and IgnoreUnknown first and makes
+// HostName concrete: redial gives ssh the full redial name, so the old name
+// no longer reaches the host by itself, and %h in HostName would expand to
+// the redial name. IgnoreUnknown has to come before the options it covers,
+// as ssh reads -o options in order.
+func finish(name, host string, opts []Option, from string) Candidate {
+	c := Candidate{Name: name, From: from}
+	if !has(opts, "HostName") {
+		c.Options = append(c.Options, Option{DirectiveKV: sshconfig.DirectiveKV{Key: "HostName", Value: sshconfig.Quote(escapePercent(host))}, From: from})
 	}
-	for _, key := range []string{"User", "Port"} {
+	first := []string{"hostname", "user", "port", "ignoreunknown"}
+	for _, key := range first {
 		for _, o := range opts {
-			if strings.EqualFold(o.Key, key) {
-				first = append(first, o)
+			if strings.ToLower(o.Key) == key {
+				if key == "hostname" {
+					o.Value = expandHostName(o.Value, host)
+				}
+				c.Options = append(c.Options, o)
 			}
 		}
 	}
-	c.Options = first
 	for _, o := range opts {
 		k := strings.ToLower(o.Key)
-		if k == "hostname" || k == "user" || k == "port" {
+		if k == "hostname" || k == "user" || k == "port" || k == "ignoreunknown" {
 			continue
 		}
 		c.Options = append(c.Options, o)
@@ -247,8 +280,9 @@ type Item struct {
 	Action   Action
 	Reason   string
 	Existing string // the redial host it collides with
-	// User is the user it connects as: its own User or the target folder's;
-	// "" leaves it to ssh (the local login name).
+	// User is the user it connects as: its own User, the target folder's,
+	// or the one ~/.ssh/config gives every host; "" leaves it to ssh (the
+	// local login name).
 	User string
 }
 
@@ -280,12 +314,42 @@ type Options struct {
 	AllowCommands     bool     // import hosts from other files that run commands
 }
 
+// planner keeps what a batch has claimed so far, so that the plan never
+// promises what AddHost would then refuse.
+type planner struct {
+	s       *session.Sessions
+	hosts   map[string]bool // paths planned as hosts
+	folders map[string]bool // folders those paths need
+}
+
+// problem says why path cannot become a host, or "" when it can.
+func (p *planner) problem(path string) string {
+	if n := p.s.Find(path); n != nil || p.hosts[path] || p.folders[path] {
+		return path + " already exists"
+	}
+	parts := strings.Split(path, "/")
+	for i := 1; i < len(parts); i++ {
+		dir := strings.Join(parts[:i], "/")
+		if n := p.s.Find(dir); (n != nil && !n.IsFolder()) || p.hosts[dir] {
+			return dir + " is a host, not a folder"
+		}
+	}
+	return ""
+}
+
+func (p *planner) claim(path string) {
+	p.hosts[path] = true
+	for d := parent(path); d != ""; d = parent(d) {
+		p.folders[d] = true
+	}
+}
+
 // Plan decides, for each candidate, whether it is added and under which
 // name, or why not. Nothing is changed.
 func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 	into := strings.Trim(strings.TrimSpace(o.Into), "/")
 	endpoints := existingEndpoints(s)
-	used := map[string]bool{}
+	pl := &planner{s: s, hosts: map[string]bool{}, folders: map[string]bool{}}
 	var out []Item
 	for _, c := range cands {
 		if !selected(c.Name, o.Hosts) {
@@ -295,45 +359,84 @@ func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 		if into != "" {
 			it.Path = into + "/" + c.Name
 		}
-		it.User = c.Get("User")
-		if it.User == "" {
-			it.User = folderUser(s, it.Path)
+		// A folder default would overrule what Host * decides for the
+		// host: write that value on the host itself.
+		inherited := folderOptions(s, it.Path)
+		it.Options = append([]Option(nil), c.Options...)
+		for _, d := range c.Deferred {
+			if hasSlot(inherited, d.Key) {
+				it.Options = append(it.Options, d)
+			}
 		}
+		effective := func(key string) string {
+			if v := it.Get(key); v != "" {
+				return v
+			}
+			if v := get(inherited, key); v != "" {
+				return v
+			}
+			return get(c.Deferred, key)
+		}
+		it.User = effective("User")
 		switch {
+		case hasControl(c.Name) || controlValue(it.Options):
+			it.Action, it.Reason = Invalid, "holds a control character"
+		case c.Conflict != "":
+			it.Action, it.Reason = Invalid, c.Conflict
 		case session.ValidateName(it.Path) != nil:
 			it.Action, it.Reason = Invalid, "redial cannot use this name: "+session.ValidateName(it.Path).Error()
-		case session.CheckDirectives(c.Directives()) != nil:
-			it.Action, it.Reason = Invalid, session.CheckDirectives(c.Directives()).Error()
+		case session.CheckDirectives(it.Directives()) != nil:
+			it.Action, it.Reason = Invalid, session.CheckDirectives(it.Directives()).Error()
+		case unknownKey(it.Options, effective("IgnoreUnknown")) != "":
+			it.Action, it.Reason = Invalid, unknownKey(it.Options, effective("IgnoreUnknown"))+" is not an option this ssh knows"
 		}
 		if it.Action == Add {
-			if n := s.Find(it.Path); n != nil || used[strings.ToLower(it.Path)] {
+			if why := pl.problem(it.Path); why != "" {
+				n := s.Find(it.Path)
 				switch {
-				case n != nil && !n.IsFolder() && !n.ReadOnly && sameDirectives(n.Block.Directives(), c.Directives()):
+				case n != nil && !n.IsFolder() && !n.ReadOnly && sameDirectives(n.Block.Directives(), it.Directives()):
 					it.Action, it.Reason, it.Existing = Present, "already in redial", it.Path
-				case o.Rename:
-					it.Path = freeName(s, it.Path, used)
+				case o.Rename && pl.free(it.Path) != "":
+					it.Path = pl.free(it.Path)
 				default:
 					it.Action, it.Existing = NameTaken, it.Path
-					it.Reason = it.Path + " already exists; use --rename or another --into"
+					it.Reason = why + "; use --rename or another --into"
 				}
 			}
 		}
 		if it.Action == Add && !o.IncludeDuplicates {
-			if p := endpoints.find(c.Get("HostName"), c.Get("Port"), c.Get("User")); p != "" {
+			if p := endpoints.find(it.Get("HostName"), effective("Port"), it.User); p != "" {
 				it.Action, it.Existing = Duplicate, p
 				it.Reason = "already in redial as " + p + " (same address)"
 			}
 		}
 		if it.Action == Add && len(c.Commands) > 0 && !c.Trusted && !o.AllowCommands {
 			it.Action = Commands
-			it.Reason = "runs a command (" + strings.Join(c.Commands, ", ") + "); use --allow-commands to import it"
+			it.Reason = "runs a program (" + strings.Join(c.Commands, ", ") + "); use --allow-commands to import it"
 		}
 		if it.Action == Add {
-			used[strings.ToLower(it.Path)] = true
+			pl.claim(it.Path)
+			endpoints.add(it.Get("HostName"), effective("Port"), it.User, it.Path)
 		}
 		out = append(out, it)
 	}
 	return out
+}
+
+// free returns the first of path-2, path-3... that can be a host, or ""
+// when the trouble is a parent, which no number fixes.
+func (p *planner) free(path string) string {
+	for i := 2; i < 10000; i++ {
+		c := path + "-" + strconv.Itoa(i)
+		why := p.problem(c)
+		if why == "" {
+			return c
+		}
+		if strings.HasSuffix(why, "not a folder") {
+			return ""
+		}
+	}
+	return ""
 }
 
 // Apply adds the items planned to be added, in one batch: on any error none
@@ -353,6 +456,44 @@ func Apply(s *session.Sessions, items []Item) (int, error) {
 	return n, nil
 }
 
+// hasControl reports a control character other than tab: terminal escape
+// sequences have no place in a host name or setting.
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r != '\t' && unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func controlValue(opts []Option) bool {
+	for _, o := range opts {
+		if hasControl(o.Key) || hasControl(o.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// Printable shows control characters of s as Go escapes (\x1b), so text
+// from a file cannot drive the terminal it is shown on.
+func Printable(s string) string {
+	if !hasControl(s) && !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func selected(name string, patterns []string) bool {
 	if len(patterns) == 0 {
 		return true
@@ -368,15 +509,6 @@ func lowerAll(in []string) []string {
 	return out
 }
 
-func freeName(s *session.Sessions, path string, used map[string]bool) string {
-	for i := 2; ; i++ {
-		p := path + "-" + strconv.Itoa(i)
-		if s.Find(p) == nil && !used[strings.ToLower(p)] {
-			return p
-		}
-	}
-}
-
 func sameDirectives(a, b []sshconfig.DirectiveKV) bool {
 	if len(a) != len(b) {
 		return false
@@ -389,14 +521,90 @@ func sameDirectives(a, b []sshconfig.DirectiveKV) bool {
 	return true
 }
 
-// folderUser is the User the nearest folder above path sets, if any.
-func folderUser(s *session.Sessions, path string) string {
+// folderOptions are the folder defaults a host at path gets, nearest
+// folder first.
+func folderOptions(s *session.Sessions, path string) []Option {
+	var out []Option
 	for p := parent(path); p != ""; p = parent(p) {
 		if b := s.FolderSettings(p); b != nil {
-			if u := b.Get("User"); u != "" {
-				return unquote(u)
+			for _, d := range b.Directives() {
+				out = append(out, Option{DirectiveKV: d})
 			}
 		}
+	}
+	return out
+}
+
+func hasSlot(opts []Option, key string) bool {
+	for _, o := range opts {
+		if slot(o.Key) == slot(key) {
+			return true
+		}
+	}
+	return false
+}
+
+// knownKeys are ssh_config keywords (lowercase) of current OpenSSH. Others
+// are checked with the ssh on this machine.
+var knownKeys = map[string]bool{}
+
+func init() {
+	for _, k := range strings.Fields(`addkeystoagent addressfamily batchmode bindaddress bindinterface
+		canonicaldomains canonicalizefallbacklocal canonicalizehostname canonicalizemaxdots
+		canonicalizepermittedcnames casignaturealgorithms certificatefile channeltimeout checkhostip
+		ciphers clearallforwardings compression connectionattempts connecttimeout controlmaster
+		controlpath controlpersist dynamicforward enableescapecommandline enablesshkeysign escapechar
+		exitonforwardfailure fingerprinthash forkafterauthentication forwardagent forwardx11
+		forwardx11timeout forwardx11trusted gatewayports globalknownhostsfile gssapiauthentication
+		gssapidelegatecredentials hashknownhosts hostbasedacceptedalgorithms hostbasedauthentication
+		hostkeyalgorithms hostkeyalias hostname identitiesonly identityagent identityfile ignoreunknown
+		ipqos kbdinteractiveauthentication kbdinteractivedevices kexalgorithms knownhostscommand
+		localcommand localforward loglevel logverbose macs nohostauthenticationforlocalhost
+		numberofpasswordprompts obscurekeystroketiming passwordauthentication permitlocalcommand
+		permitremoteopen pkcs11provider port preferredauthentications proxycommand proxyjump
+		proxyusefdpass pubkeyacceptedalgorithms pubkeyauthentication rekeylimit remotecommand
+		remoteforward requesttty requiredrsasize revokedhostkeys securitykeyprovider sendenv
+		serveralivecountmax serveraliveinterval sessiontype setenv stdinnull streamlocalbindmask
+		streamlocalbindunlink stricthostkeychecking syslogfacility tag tcpkeepalive tunnel tunneldevice
+		updatehostkeys user userknownhostsfile verifyhostkeydns visualhostkey warnweakcrypto
+		xauthlocation`) {
+		knownKeys[k] = true
+	}
+	for k := range slots {
+		knownKeys[k] = true
+	}
+}
+
+// sshKnows asks the ssh on this machine whether it knows key. Without ssh,
+// every key counts as known.
+var sshKnows = func() func(key string) bool {
+	var mu sync.Mutex
+	cache := map[string]bool{}
+	return func(key string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if v, ok := cache[key]; ok {
+			return v
+		}
+		out, err := exec.Command("ssh", "-G", "-F", "none", "-o", key+"=x", "redial-import-check").CombinedOutput()
+		known := err == nil || !strings.Contains(strings.ToLower(string(out)), "bad configuration option")
+		cache[key] = known
+		return known
+	}
+}()
+
+// unknownKey returns the first option ssh would refuse as unknown, when
+// IgnoreUnknown does not cover it: written on a redial host it would stop
+// ssh, and break ~/.ssh/config for every host when the sessions file is
+// included there.
+func unknownKey(opts []Option, ignore string) string {
+	pats := lowerAll(strings.Split(ignore, ","))
+	for _, o := range opts {
+		k := strings.ToLower(o.Key)
+		if knownKeys[k] || (ignore != "" && sshconfig.MatchList(pats, k)) || sshKnows(k) {
+			continue
+		}
+		return o.Key
 	}
 	return ""
 }
@@ -419,6 +627,11 @@ func addressKey(host, port string) string {
 		port = "22"
 	}
 	return strings.ToLower(strings.TrimSuffix(host, ".")) + " " + port
+}
+
+func (e endpointSet) add(host, port, user, path string) {
+	k := addressKey(unquote(host), port)
+	e[k] = append(e[k], endpoint{user: user, path: path})
 }
 
 // find returns a redial host that reaches the same address: the same
@@ -472,16 +685,4 @@ func existingEndpoints(s *session.Sessions) endpointSet {
 		walk(s.Root)
 	}
 	return out
-}
-
-// ForName resolves one name of the user's ~/.ssh/config as FromConfig
-// would: what the copy action offers for a host it shows read-only.
-func ForName(user *Config, name string) Candidate {
-	opts, matchSkipped := user.resolve(name, true)
-	c := finish(name, name, opts, "")
-	c.Trusted = true
-	if matchSkipped {
-		c.Warnings = append(c.Warnings, "Match blocks in "+tilde(user.Path, user.home)+" were not evaluated and may change its settings")
-	}
-	return c
 }

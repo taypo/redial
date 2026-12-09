@@ -4,6 +4,7 @@
 package importer
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ type Option struct {
 type entry struct {
 	key, value string
 	from       string
-	conds      [][]string // Host pattern lists (lowercase) that must all match
+	conds      [][]string // Host pattern lists that must all match, as written
 	inMatch    bool       // under a Match block, which is not evaluated
 	// matchHosts are the host and originalhost criteria of that Match
 	// block: when one rules a name out, the block cannot apply to it.
@@ -32,8 +33,9 @@ type entry struct {
 }
 
 type hostCriterion struct {
-	patterns []string
+	patterns []string // lowercase: ssh lowercases the name for Match
 	negated  bool
+	original bool // originalhost: the name typed; host is the HostName
 }
 
 // global reports whether the entry applies to every host: lines above the
@@ -56,15 +58,15 @@ type Name struct {
 // Config is an ssh_config file and the files it includes, in the order ssh
 // reads them.
 type Config struct {
-	Path     string
-	entries  []entry
-	names    []Name
-	byName   map[string]bool // lowercase concrete names
-	hasMatch bool
+	Path    string
+	entries []entry
+	names   []Name
+	byName  map[string]bool // concrete names
 	// Problems are includes that could not be read and the like: settings
 	// from them are missing.
 	Problems []string
 	home     string
+	userConf bool // ~/.ssh/config: its includes must pass ssh's permission check
 }
 
 // Names returns the concrete host names, first occurrence of each, in file
@@ -72,7 +74,7 @@ type Config struct {
 func (c *Config) Names() []Name { return c.names }
 
 // HasName reports whether name is a concrete host name in the config.
-func (c *Config) HasName(name string) bool { return c != nil && c.byName[strings.ToLower(name)] }
+func (c *Config) HasName(name string) bool { return c != nil && c.byName[name] }
 
 const maxDepth = 16 // as in ssh
 
@@ -80,11 +82,12 @@ const maxDepth = 16 // as in ssh
 // Include paths that are not absolute (taken from ~/.ssh, as ssh does for a
 // user config).
 func LoadConfig(path, home string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path)
 	if err != nil {
 		return nil, err
 	}
-	c := &Config{Path: path, byName: map[string]bool{}, home: home}
+	c := &Config{Path: path, byName: map[string]bool{}, home: home,
+		userConf: canonical(path) == canonical(filepath.Join(home, ".ssh", "config"))}
 	r := &reader{c: c, open: map[string]bool{}}
 	r.file(path, data, nil, false, 0)
 	return c, nil
@@ -122,9 +125,6 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 			from += " (" + block + ")"
 		}
 		r.c.entries = append(r.c.entries, entry{key: l.Key, value: l.Value, from: from, conds: conds, inMatch: inMatch, matchHosts: matchHosts})
-		if inMatch {
-			r.c.hasMatch = true
-		}
 	}
 	for _, l := range f.Preamble {
 		line(l, outer, outerMatch, "")
@@ -138,21 +138,20 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 		matchHosts = nil
 		block := strings.TrimSpace(b.Header.Key + " " + b.Header.Value)
 		if b.Kind == sshconfig.HostBlock {
+			// ssh matches Host patterns against the name as typed, case
+			// and all: Host WEB* takes WEB-1 but not web-1.
 			var pats []string
 			for _, p := range b.Patterns() {
-				p = strings.ToLower(strings.Trim(p, `"`))
-				if p == "" {
-					continue
+				if p = strings.Trim(p, `"`); p != "" {
+					pats = append(pats, p)
 				}
-				pats = append(pats, p)
 			}
 			conds = append(append([][]string{}, outer...), pats)
-			for _, p := range b.Patterns() {
-				p = strings.Trim(p, `"`)
-				if p == "" || strings.ContainsAny(p, "*?!") || r.c.byName[strings.ToLower(p)] {
+			for _, p := range pats {
+				if strings.ContainsAny(p, "*?!") || r.c.byName[p] {
 					continue
 				}
-				r.c.byName[strings.ToLower(p)] = true
+				r.c.byName[p] = true
 				r.c.names = append(r.c.names, Name{Name: p, From: at()})
 			}
 		} else if strings.EqualFold(strings.TrimSpace(b.Header.Value), "all") {
@@ -184,7 +183,7 @@ func hostCriteria(v string) []hostCriterion {
 			continue // no argument
 		case "host", "originalhost":
 			if i+1 < len(args) {
-				out = append(out, hostCriterion{patterns: strings.Split(strings.ToLower(args[i+1]), ","), negated: neg})
+				out = append(out, hostCriterion{patterns: strings.Split(strings.ToLower(args[i+1]), ","), negated: neg, original: kw == "originalhost"})
 			}
 		}
 		i++ // the criterion's argument
@@ -203,21 +202,41 @@ func (r *reader) include(value string, conds [][]string, inMatch bool, depth int
 		}
 		sort.Strings(matches)
 		for _, m := range matches {
+			// glob(3), which ssh uses, does not let * match a leading dot.
+			if strings.HasPrefix(filepath.Base(m), ".") && !strings.HasPrefix(filepath.Base(pattern), ".") {
+				continue
+			}
+			if fi, err := os.Stat(m); err == nil && fi.IsDir() {
+				continue
+			}
 			if depth+1 > maxDepth {
 				r.c.Problems = append(r.c.Problems, fmt.Sprintf("%s: includes nested deeper than %d; %s skipped", at, maxDepth, tilde(m, r.c.home)))
 				continue
 			}
-			data, err := os.ReadFile(m)
+			data, err := readRegular(m)
+			if err == nil && r.c.userConf {
+				err = securePermissions(m)
+			}
 			if err != nil {
-				if fi, serr := os.Stat(m); serr == nil && fi.IsDir() {
-					continue
-				}
-				r.c.Problems = append(r.c.Problems, fmt.Sprintf("%s: cannot read %s: %v", at, tilde(m, r.c.home), err))
+				r.c.Problems = append(r.c.Problems, fmt.Sprintf("%s: cannot use %s: %v", at, tilde(m, r.c.home), err))
 				continue
 			}
 			r.file(m, data, conds, inMatch, depth+1)
 		}
 	}
+}
+
+// readRegular reads a regular file: a FIFO or a device named by an Include
+// would hang or mislead the import.
+func readRegular(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	return os.ReadFile(path)
 }
 
 // expandPath resolves ~ and ${VAR} and makes a relative path relative to
@@ -264,52 +283,139 @@ var multiValued = map[string]bool{
 	"identityfile": true, "certificatefile": true, "sendenv": true,
 }
 
-// commandKeys run a command on this machine (or, RemoteCommand, on the
-// host) when ssh connects.
+// slots maps keywords that set the same thing to one name: aliases, and
+// ProxyJump and ProxyCommand, of which the first one found wins.
+var slots = map[string]string{
+	"proxyjump": "proxy", "proxycommand": "proxy",
+	"pubkeyacceptedkeytypes":          "pubkeyacceptedalgorithms",
+	"hostbasedkeytypes":               "hostbasedacceptedalgorithms",
+	"hostbasedacceptedkeytypes":       "hostbasedacceptedalgorithms",
+	"challengeresponseauthentication": "kbdinteractiveauthentication",
+	"skeyauthentication":              "kbdinteractiveauthentication",
+	"tisauthentication":               "kbdinteractiveauthentication",
+	"dsaauthentication":               "pubkeyauthentication",
+}
+
+// slot is the setting a keyword sets.
+func slot(key string) string {
+	k := strings.ToLower(key)
+	if s, ok := slots[k]; ok {
+		return s
+	}
+	return k
+}
+
+// commandKeys run a program on this machine (or, RemoteCommand, on the
+// host) or load a library into ssh when it connects.
 var commandKeys = map[string]bool{
 	"proxycommand": true, "localcommand": true, "knownhostscommand": true, "remotecommand": true,
+	"pkcs11provider": true, "securitykeyprovider": true, "xauthlocation": true,
+}
+
+// resolved is what ssh takes from a config for one name.
+type resolved struct {
+	opts []Option // to carry
+	// deferred are values that a block for every host wins: ssh still
+	// reads the file and applies them, so they are not carried, but a
+	// folder default for the same setting has to be overruled with them.
+	deferred     []Option
+	matchSkipped bool // a Match block may apply but was not evaluated
+	// conflict says why the settings cannot be passed on as they are.
+	conflict string
 }
 
 // resolve returns what ssh takes from this config for name: walking the
-// directives in order, the first value of each key, every value of the keys
-// that add up, from the blocks that match the name. With skipGlobal, values
-// from blocks that apply to every host are left out, since ssh reads this
-// file itself and still applies them; a key such a block wins is left out
-// too, so it stays theirs. matchSkipped reports Match blocks that were not
-// evaluated.
-func (c *Config) resolve(name string, skipGlobal bool) (opts []Option, matchSkipped bool) {
-	lname := strings.ToLower(name)
+// directives in order, the first value of each setting and every value of
+// the keys that add up, from the blocks that match the name. With
+// skipGlobal, what blocks for every host decide is left to ssh, which reads
+// this file itself; HostName and IgnoreUnknown are carried all the same,
+// and a key that adds up is carried whole, in order, once the name has a
+// value of its own (ssh drops the repeats), except SendEnv, whose order
+// does not matter.
+func (c *Config) resolve(name string, skipGlobal bool) resolved {
+	var r resolved
+	var hits []entry
+	own := map[string]bool{} // keys that add up and have a value for this name
 	seen := map[string]bool{}
+	hostName := name
 	for _, e := range c.entries {
-		if e.inMatch {
-			if mayMatch(e.matchHosts, lname) {
-				matchSkipped = true
-			}
-			continue
-		}
-		if !active(e.conds, lname) {
+		if e.inMatch || !active(e.conds, name) {
 			continue
 		}
 		k := strings.ToLower(e.key)
-		if !multiValued[k] {
-			if seen[k] {
+		if multiValued[k] {
+			own[k] = own[k] || !e.global()
+		} else {
+			if seen[slot(k)] {
 				continue
 			}
-			seen[k] = true
+			seen[slot(k)] = true
+			if k == "hostname" {
+				hostName = expandHostName(unquote(e.value), name)
+			}
 		}
-		if skipGlobal && e.global() {
+		hits = append(hits, e)
+	}
+	for _, e := range c.entries {
+		if e.inMatch && mayMatch(e.matchHosts, name, hostName) {
+			r.matchSkipped = true
+		}
+	}
+	if skipGlobal {
+		r.conflict = sendEnvConflict(hits)
+	}
+	for _, e := range hits {
+		k := strings.ToLower(e.key)
+		o := Option{DirectiveKV: sshconfig.DirectiveKV{Key: e.key, Value: e.value}, From: e.from}
+		switch {
+		case !skipGlobal || !e.global() || k == "hostname" || k == "ignoreunknown":
+			r.opts = append(r.opts, o)
+		case multiValued[k]:
+			// SendEnv names a set of variables, and ssh keeps repeats:
+			// the host's own are enough.
+			if own[k] && k != "sendenv" {
+				r.opts = append(r.opts, o)
+			}
+		default:
+			r.deferred = append(r.deferred, o)
+		}
+	}
+	return r
+}
+
+// sendEnvConflict reports a SendEnv -VAR of the host's own while a block
+// for every host sends variables too: ssh reads ~/.ssh/config again after
+// the -o options and would send them after all.
+func sendEnvConflict(hits []entry) string {
+	global, remove := false, false
+	for _, e := range hits {
+		if !strings.EqualFold(e.key, "SendEnv") {
 			continue
 		}
-		opts = append(opts, Option{DirectiveKV: sshconfig.DirectiveKV{Key: e.key, Value: e.value}, From: e.from})
+		if e.global() {
+			global = true
+			continue
+		}
+		for _, v := range strings.Fields(unquote(e.value)) {
+			remove = remove || strings.HasPrefix(v, "-")
+		}
 	}
-	return opts, matchSkipped
+	if global && remove {
+		return "SendEnv removes a variable that Host * sends; redial cannot pass that on"
+	}
+	return ""
 }
 
 // mayMatch reports whether a Match block with these host criteria could
-// apply to name: every criterion has to hold for it to apply.
-func mayMatch(hosts []hostCriterion, name string) bool {
+// apply: every criterion has to hold for it to apply. originalhost is
+// matched against the name, host against the HostName it resolves to.
+func mayMatch(hosts []hostCriterion, name, hostName string) bool {
 	for _, h := range hosts {
-		if sshconfig.MatchList(h.patterns, name) == h.negated {
+		n := hostName
+		if h.original {
+			n = name
+		}
+		if sshconfig.MatchList(h.patterns, strings.ToLower(n)) == h.negated {
 			return false
 		}
 	}

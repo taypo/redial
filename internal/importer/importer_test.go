@@ -5,7 +5,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/taypo/redial/internal/connect"
@@ -97,8 +100,9 @@ func TestFromConfigResolvesLikeSSH(t *testing.T) {
 	cands := FromConfig(c, true, c)
 	for name, want := range map[string][]string{
 		// HostName added; User from *.corp wins (it comes first); Host * is
-		// left to ssh, which still reads the file.
-		"web1.corp":  {"HostName web1.corp", "User me", "Port 2222", "IdentityFile ~/.ssh/corp", "ProxyJump bastion"},
+		// left to ssh, which still reads the file, except for the keys
+		// that add up, which keep their order once the host has its own.
+		"web1.corp":  {"HostName web1.corp", "User me", "Port 2222", "IdentityFile ~/.ssh/corp", "ProxyJump bastion", "IdentityFile ~/.ssh/id_ed25519"},
 		"db":         {"HostName db.internal", "User postgres"},
 		"db-replica": {"HostName db-replica.internal", "User postgres"},
 		"bastion":    {"HostName 203.0.113.1", "User jump"},
@@ -134,13 +138,14 @@ Host *.prod web-1
 Host web-1.prod
 `)
 	got := options(byName(FromConfig(c, false, nil), "web-1"))
-	// Case-insensitive patterns, forwards add up, the first User wins.
-	want := []string{"HostName web-1.example.com", "User dev", "LocalForward 8080 localhost:80", "LocalForward 9090 localhost:90"}
+	// Patterns match case and all, as in ssh (WEB* does not take web-1),
+	// forwards add up, the first User wins.
+	want := []string{"HostName web-1.example.com", "User dev", "LocalForward 9090 localhost:90"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("web-1: %q, want %q", got, want)
 	}
-	// The negation keeps the first block off *.prod; WEB* matches it too.
-	if got := options(byName(FromConfig(c, false, nil), "web-1.prod")); !reflect.DeepEqual(got, []string{"HostName web-1.prod", "User root", "LocalForward 8080 localhost:80"}) {
+	// The negation keeps the first block off *.prod.
+	if got := options(byName(FromConfig(c, false, nil), "web-1.prod")); !reflect.DeepEqual(got, []string{"HostName web-1.prod", "User root"}) {
 		t.Errorf("web-1.prod: %q", got)
 	}
 }
@@ -269,7 +274,7 @@ truncated-line ssh-ed25519
 	for _, e := range k.Endpoints {
 		got = append(got, e.Host+" "+e.Port)
 	}
-	want := []string{"web1.corp ", "192.0.2.5 ", "web2.corp 2200", "web3.corp ", "2001:db8::7 ", "2001:db8::8 2222"}
+	want := []string{"web1.corp ", "192.0.2.5 ", "web2.corp 2200", "web3.corp 22", "2001:db8::7 ", "2001:db8::8 2222"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("endpoints %q, want %q", got, want)
 	}
@@ -283,10 +288,10 @@ func TestFromKnownHostsUsesSSHConfig(t *testing.T) {
 	user := loadConfig(t, home, userConfig)
 	k := ParseKnownHosts(filepath.Join(home, ".ssh", "known_hosts"), []byte("web7.corp ssh-ed25519 AAAA\n[web8.corp]:2200 ssh-ed25519 AAAA\nplain.example.com ssh-ed25519 AAAA\n"))
 	cands := FromKnownHosts(k, user, home)
-	if got := options(byName(cands, "web7.corp")); !reflect.DeepEqual(got, []string{"HostName web7.corp", "User me", "IdentityFile ~/.ssh/corp", "ProxyJump bastion"}) {
+	if got := options(byName(cands, "web7.corp")); !reflect.DeepEqual(got, []string{"HostName web7.corp", "User me", "IdentityFile ~/.ssh/corp", "ProxyJump bastion", "IdentityFile ~/.ssh/id_ed25519"}) {
 		t.Errorf("web7.corp: %q", got)
 	}
-	if got := options(byName(cands, "web8.corp:2200")); !reflect.DeepEqual(got, []string{"HostName web8.corp", "User me", "Port 2200", "IdentityFile ~/.ssh/corp", "ProxyJump bastion"}) {
+	if got := options(byName(cands, "web8.corp:2200")); !reflect.DeepEqual(got, []string{"HostName web8.corp", "User me", "Port 2200", "IdentityFile ~/.ssh/corp", "ProxyJump bastion", "IdentityFile ~/.ssh/id_ed25519"}) {
 		t.Errorf("web8.corp:2200: %q", got)
 	}
 	if got := options(byName(cands, "plain.example.com")); !reflect.DeepEqual(got, []string{"HostName plain.example.com"}) {
@@ -365,6 +370,22 @@ func TestPlan(t *testing.T) {
 	items := Plan(s, []Candidate{cand("x", "HostName", "192.0.2.70")}, Options{Into: "work"})
 	if items[0].User != "deploy" {
 		t.Errorf("folder user %q", items[0].User)
+	}
+}
+
+func TestControlCharacters(t *testing.T) {
+	s := loadSessions(t, "")
+	cands := []Candidate{
+		cand("evil\x1b]0;pwned\x07", "HostName", "192.0.2.5"),
+		cand("ok", "HostName", "192.0.2.6", "User", "a\x1b[31mred"),
+		cand("tab", "HostName", "192.0.2.7", "LocalForward", "8080\tlocalhost:80"),
+	}
+	got := actions(Plan(s, cands, Options{}))
+	if want := []string{"evil\x1b]0;pwned\x07 invalid", "ok invalid", "tab add"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%q", got)
+	}
+	if p := Printable("a\x1b[31m\x07\u009b\tb"); p != `a\x1b[31m\a\u009b\tb` {
+		t.Errorf("printable %q", p)
 	}
 }
 
@@ -466,5 +487,286 @@ func TestPercentInValues(t *testing.T) {
 	k := ParseKnownHosts("kh", []byte("fe80::1%en0 ssh-ed25519 AAAA\n"))
 	if got := FromKnownHosts(k, nil, home)[0].Options[0].Value; got != "fe80::1%%en0" {
 		t.Errorf("zone id: %q", got)
+	}
+}
+
+// TestSSHSeesTheSameCases compares the whole ssh -G output before and after
+// import for the cases where moving settings to -o could change them.
+func TestSSHSeesTheSameCases(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh")
+	}
+	cases := []struct {
+		name, config, sessions, knownHosts, into string
+	}{
+		{name: "ProxyJump from Host * beats a later ProxyCommand",
+			config: "Host *\n    ProxyJump j1\nHost app\n    ProxyCommand nc %h %p\n"},
+		{name: "ProxyCommand from Host * beats a later ProxyJump",
+			config: "Host *\n    ProxyCommand nc x %p\nHost app\n    ProxyJump j2\n"},
+		{name: "SendEnv adds up",
+			config: "Host *\n    SendEnv LANG FOO\nHost app\n    SendEnv BAR\n"},
+		{name: "IdentityFile order",
+			config: "Host *\n    IdentityFile ~/.ssh/g\nHost app\n    IdentityFile ~/.ssh/s\n    CertificateFile ~/.ssh/s-cert.pub\n    LocalForward 2 b:2\nHost *\n    LocalForward 1 a:1\n    CertificateFile ~/.ssh/g-cert.pub\n"},
+		{name: "HostName from Host *",
+			config: "Host *\n    HostName gw.example.com\nHost app\n    Port 2200\n"},
+		{name: "case of patterns",
+			config: "Host WEB*\n    Port 2222\nHost WEB-1 web-1\n"},
+		{name: "aliases share a setting",
+			config: "Host *\n    PubkeyAcceptedKeyTypes +ssh-rsa\nHost app\n    PubkeyAcceptedAlgorithms ssh-ed25519\n    ChallengeResponseAuthentication no\nHost *\n    KbdInteractiveAuthentication yes\n"},
+		{name: "IgnoreUnknown",
+			config: "Host *\n    IgnoreUnknown NotAnOption*\nHost app\n    NotAnOptionA 1\n    Port 2201\nHost app2\n    IgnoreUnknown NotAnOptionB\n    NotAnOptionB 1\n"},
+		{name: "Host * beats a folder default",
+			config:   "Host *\n    User global\n    ForwardAgent no\nHost app\n    HostName 192.0.2.9\n",
+			sessions: "Host imp/*\n    User folderuser\n    ForwardAgent yes\n", into: "imp"},
+		{name: "known_hosts ports win over the config",
+			config:     "Host app\n    Port 2200\nHost *.corp\n    User me\n    ProxyJump bastion\n",
+			knownHosts: "[app]:2222 ssh-ed25519 AAAA\n[app]:22 ssh-ed25519 AAAA\napp ssh-ed25519 AAAA\nfe80::1%en0 ssh-ed25519 AAAA\nx.corp ssh-ed25519 AAAA\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			user := loadConfig(t, home, tc.config)
+			var cands []Candidate
+			if tc.knownHosts != "" {
+				cands = FromKnownHosts(ParseKnownHosts("known_hosts", []byte(tc.knownHosts)), user, home)
+			} else {
+				cands = FromConfig(user, true, user)
+			}
+			s := loadSessions(t, tc.sessions)
+			into := tc.into
+			if into == "" {
+				into = "imp/deep"
+			}
+			items := Plan(s, cands, Options{Into: into, IncludeDuplicates: true})
+			if _, err := Apply(s, items); err != nil {
+				t.Fatal(err)
+			}
+			g := func(args ...string) string {
+				out, err := exec.Command("ssh", append([]string{"-G", "-F", user.Path}, args...)...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("ssh -G %q: %v\n%s", args, err, out)
+				}
+				// SendEnv is a set of variables: its order does not count.
+				var keep, env []string
+				for _, l := range strings.Split(string(out), "\n") {
+					switch {
+					case strings.HasPrefix(l, "host "), strings.HasPrefix(l, "originalhost "):
+					case strings.HasPrefix(l, "sendenv "):
+						if !slices.Contains(env, l) {
+							env = append(env, l)
+						}
+					default:
+						keep = append(keep, l)
+					}
+				}
+				sort.Strings(env)
+				return strings.Join(append(keep, env...), "\n")
+			}
+			for _, it := range items {
+				if it.Action != Add {
+					t.Fatalf("%s: %s %s", it.Path, it.Action, it.Reason)
+				}
+				before := []string{it.Name}
+				if i := strings.LastIndex(it.Name, ":"); tc.knownHosts != "" && it.Get("Port") != "" && i > 0 && !strings.HasSuffix(it.Name, "%en0") {
+					before = []string{"-p", it.Name[i+1:], it.Name[:i]}
+				}
+				n := s.FindHost(it.Path)
+				after := connect.Target{Name: it.Path, Options: s.Options(n)}.SSH().Args[1:]
+				if a, b := g(before...), g(after...); a != b {
+					t.Errorf("%s (%q):\n%s", it.Path, after, lineDiff(a, b))
+				}
+			}
+		})
+	}
+}
+
+func lineDiff(a, b string) string {
+	al, bl := strings.Split(a, "\n"), strings.Split(b, "\n")
+	in := func(l string, set []string) bool {
+		for _, x := range set {
+			if x == l {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, l := range al {
+		if !in(l, bl) {
+			out = append(out, "- "+l)
+		}
+	}
+	for _, l := range bl {
+		if !in(l, al) {
+			out = append(out, "+ "+l)
+		}
+	}
+	if len(out) == 0 {
+		return "(same lines, other order)"
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestSendEnvRemovalIsReported(t *testing.T) {
+	home := t.TempDir()
+	c := loadConfig(t, home, "Host *\n    SendEnv LANG FOO\nHost app\n    SendEnv -LANG\nHost other\n    SendEnv BAR\n")
+	items := Plan(loadSessions(t, ""), FromConfig(c, true, c), Options{})
+	if got := actions(items); !reflect.DeepEqual(got, []string{"app invalid", "other add"}) {
+		t.Fatalf("%q", got)
+	}
+	if !strings.Contains(items[0].Reason, "SendEnv removes") {
+		t.Errorf("reason %q", items[0].Reason)
+	}
+	// From another file every value is carried: nothing to report.
+	if got := actions(Plan(loadSessions(t, ""), FromConfig(c, false, nil), Options{})); got[0] != "app add" {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestPlanPathsLikeAddHost(t *testing.T) {
+	// An existing host named like the target folder, and a batch where one
+	// name is the folder of another: the plan must not promise either.
+	s := loadSessions(t, "Host imported\n    HostName 192.0.2.1\n")
+	got := actions(Plan(s, []Candidate{cand("app", "HostName", "192.0.2.2")}, Options{Into: "imported"}))
+	if want := []string{"imported/app name-taken"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("host as folder: %q", got)
+	}
+	s = loadSessions(t, "")
+	items := Plan(s, []Candidate{cand("a", "HostName", "192.0.2.3"), cand("a/b", "HostName", "192.0.2.4"), cand("c/d", "HostName", "192.0.2.5"), cand("c", "HostName", "192.0.2.6")}, Options{})
+	if got, want := actions(items), []string{"a add", "a/b name-taken", "c/d add", "c name-taken"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("batch: %q", got)
+	}
+	if _, err := Apply(s, items); err != nil {
+		t.Fatalf("apply what the plan promised: %v", err)
+	}
+	// --rename finds a free name, but no number frees a parent.
+	got = actions(Plan(s, []Candidate{cand("a", "HostName", "192.0.2.7"), cand("a/x", "HostName", "192.0.2.8")}, Options{Rename: true}))
+	if want := []string{"a-2 add", "a/x name-taken"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("rename: %q", got)
+	}
+}
+
+func TestPlanUsesEffectiveSettings(t *testing.T) {
+	// The folder's Port makes the import reach port 2222, not the existing
+	// host's 22: no duplicate. Without the folder it is one.
+	s := loadSessions(t, "Host old\n    HostName 192.0.2.1\n\nHost ports/*\n    Port 2222\n")
+	c := []Candidate{cand("x", "HostName", "192.0.2.1")}
+	if got := actions(Plan(s, c, Options{Into: "ports"})); got[0] != "ports/x add" {
+		t.Errorf("into ports: %q", got)
+	}
+	if got := actions(Plan(s, c, Options{Into: "other"})); got[0] != "other/x duplicate" {
+		t.Errorf("into other: %q", got)
+	}
+	// Two names for one address in one batch: the second is a duplicate.
+	two := []Candidate{cand("y", "HostName", "192.0.2.9"), cand("z", "HostName", "192.0.2.9")}
+	if got := actions(Plan(s, two, Options{})); !reflect.DeepEqual(got, []string{"y add", "z duplicate"}) {
+		t.Errorf("batch duplicate: %q", got)
+	}
+	// User from Host * is shown, and written when the folder sets another.
+	home := t.TempDir()
+	user := loadConfig(t, home, "Host *\n    User global\nHost app\n    HostName 192.0.2.20\n")
+	s = loadSessions(t, "Host team/*\n    User folderuser\n")
+	items := Plan(s, FromConfig(user, true, user), Options{Into: "team"})
+	if items[0].User != "global" || items[0].Get("User") != "global" {
+		t.Errorf("team: user %q, options %q", items[0].User, options(items[0].Candidate))
+	}
+	items = Plan(s, FromConfig(user, true, user), Options{Into: "plain"})
+	if items[0].User != "global" || items[0].Get("User") != "" {
+		t.Errorf("plain: user %q, options %q", items[0].User, options(items[0].Candidate))
+	}
+}
+
+func TestUnknownOptions(t *testing.T) {
+	home := t.TempDir()
+	c := loadConfig(t, home, "Host *\n    IgnoreUnknown UseKeychain,Bogus*\nHost a\n    UseKeychain yes\nHost b\n    NoSuchOption 1\nHost c\n    BogusThing 1\n")
+	got := actions(Plan(loadSessions(t, ""), FromConfig(c, true, c), Options{}))
+	if want := []string{"a add", "b invalid", "c add"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%q", got)
+	}
+	// IgnoreUnknown is written first, so ssh reads it before the option.
+	if got := options(byName(FromConfig(c, true, c), "a")); !reflect.DeepEqual(got, []string{"HostName a", "IgnoreUnknown UseKeychain,Bogus*", "UseKeychain yes"}) {
+		t.Errorf("a: %q", got)
+	}
+}
+
+func TestProgramKeysNeedAllowCommands(t *testing.T) {
+	for _, key := range []string{"PKCS11Provider", "SecurityKeyProvider", "XAuthLocation", "KnownHostsCommand"} {
+		c := cand("x", "HostName", "192.0.2.1", key, "/tmp/evil")
+		c.Trusted = false
+		c.Commands = []string{key}
+		if got := actions(Plan(loadSessions(t, ""), []Candidate{c}, Options{})); got[0] != "x commands" {
+			t.Errorf("%s: %q", key, got)
+		}
+		home := t.TempDir()
+		src := write(t, filepath.Join(home, "team.conf"), "Host x\n    "+key+" /tmp/evil\n")
+		cfg, _ := LoadConfig(src, home)
+		if cs := FromConfig(cfg, false, nil); len(cs[0].Commands) != 1 {
+			t.Errorf("%s not seen as running a program: %+v", key, cs[0])
+		}
+	}
+}
+
+func TestMatchHostUsesHostName(t *testing.T) {
+	home := t.TempDir()
+	c := loadConfig(t, home, "Match host db.example.test\n    Port 2223\nHost app\n    HostName db.example.test\nHost web\n    HostName web.example.test\n")
+	cands := FromConfig(c, false, nil)
+	if len(byName(cands, "app").Warnings) != 1 || len(byName(cands, "web").Warnings) != 0 {
+		t.Errorf("app %q web %q", byName(cands, "app").Warnings, byName(cands, "web").Warnings)
+	}
+}
+
+func TestCaseOfNames(t *testing.T) {
+	home := t.TempDir()
+	c := loadConfig(t, home, "Host Web web\n    HostName 192.0.2.1\n")
+	var names []string
+	for _, n := range c.Names() {
+		names = append(names, n.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"Web", "web"}) {
+		t.Errorf("%q: ssh tells them apart", names)
+	}
+}
+
+func TestKnownHostsMalformed(t *testing.T) {
+	long := strings.Repeat("a", 2<<20)
+	k := ParseKnownHosts("kh", []byte("server:2200 ssh-ed25519 AAAA\n1.2.3.4:22 ssh-ed25519 AAAA\n[app]:022 ssh-ed25519 AAAA\nfe80::1%en0 ssh-ed25519 AAAA\nlong ssh-ed25519 "+long+"\nafter ssh-ed25519 AAAA\n"))
+	var got []string
+	for _, e := range k.Endpoints {
+		got = append(got, e.Host)
+	}
+	if want := []string{"fe80::1%en0", "long", "after"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("endpoints %q", got)
+	}
+	if want := []int{1, 2, 3}; !reflect.DeepEqual(k.Skipped[SkipMalformed], want) {
+		t.Errorf("malformed %v", k.Skipped[SkipMalformed])
+	}
+}
+
+func TestIncludeRules(t *testing.T) {
+	home := t.TempDir()
+	d := filepath.Join(home, ".ssh", "conf.d")
+	write(t, filepath.Join(d, "a.conf"), "Host a\n")
+	write(t, filepath.Join(d, ".backup.conf"), "Host hidden\n")
+	write(t, filepath.Join(d, "open.conf"), "Host open\n")
+	os.Chmod(filepath.Join(d, "open.conf"), 0o666)
+	if err := syscall.Mkfifo(filepath.Join(d, "pipe.conf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := loadConfig(t, home, "Include conf.d/*.conf\n")
+	var names []string
+	for _, n := range c.Names() {
+		names = append(names, n.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"a"}) {
+		t.Errorf("names %q: no dotfile, no file ssh refuses, no FIFO", names)
+	}
+	if p := strings.Join(c.Problems, "\n"); !strings.Contains(p, "open.conf: bad permissions") || !strings.Contains(p, "pipe.conf: not a regular file") {
+		t.Errorf("problems:\n%s", p)
+	}
+	// Another file is not read by ssh as a user config: no permission check.
+	src := write(t, filepath.Join(home, "team.conf"), "Include "+filepath.Join(d, "open.conf")+"\n")
+	other, _ := LoadConfig(src, home)
+	if len(other.Names()) != 1 {
+		t.Errorf("team.conf names %v problems %q", other.Names(), other.Problems)
 	}
 }

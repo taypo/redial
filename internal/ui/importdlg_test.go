@@ -165,3 +165,25 @@ func TestImportPickerShortTerminal(t *testing.T) {
 		t.Fatalf("cursor row not shown:\n%s", view)
 	}
 }
+
+func TestImportPickerPasteAndEscapes(t *testing.T) {
+	m, _ := newModel(t, state.State{})
+	writeHome(t, m, "config", importConfig+"Host evil\x1b]0;pwned\x07\n\tHostName 192.0.2.66\n")
+	d := openImportFrom(t, m, false)
+	view := d.view(120, 30)
+	if strings.Contains(view, "\x07") || strings.Contains(view, "\x1b]0") || !strings.Contains(ansi.Strip(view), `evil\x1b]0;pwned\a`) {
+		t.Fatalf("view:\n%q", view)
+	}
+	m.Update(tea.PasteMsg{Content: "api"})
+	if d.filter.Value() != "api" || len(d.visible) != 1 {
+		t.Fatalf("paste into the filter: %q, %d shown", d.filter.Value(), len(d.visible))
+	}
+	m.Update(tab)
+	for range len("imported") {
+		press(m, "backspace")
+	}
+	m.Update(tea.PasteMsg{Content: "pasted"})
+	if d.folder.Value() != "pasted" || d.items[0].Path != "pasted/web.corp" {
+		t.Fatalf("paste into the folder: %q, %q", d.folder.Value(), d.items[0].Path)
+	}
+}

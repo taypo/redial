@@ -44,7 +44,13 @@ func parseImport(args []string) (importFlags, error) {
 			i++
 			return args[i], nil
 		}
-		key, _, _ := strings.Cut(arg, "=")
+		key, _, hasValue := strings.Cut(arg, "=")
+		switch key {
+		case "--apply", "--json", "--rename", "--include-duplicates", "--allow-commands", "--no-ssh-config", "-h", "--help":
+			if hasValue {
+				return f, fmt.Errorf("import: %s takes no value", key)
+			}
+		}
 		switch key {
 		case "--into":
 			v, err := value()
@@ -97,15 +103,19 @@ func parseImport(args []string) (importFlags, error) {
 
 // candidates reads the source and returns its hosts, and notes about what
 // it could not use.
-func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, error) {
+func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, bool, error) {
 	home := a.home
 	userPath := filepath.Join(home, ".ssh", "config")
-	user, err := importer.LoadConfig(userPath, home)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, err
+	var user *importer.Config
+	if !f.noSSHConfig {
+		var err error
+		user, err = importer.LoadConfig(userPath, home)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, nil, false, err
+			}
+			user = nil
 		}
-		user = nil
 	}
 	var notes []string
 	if f.source == "ssh-config" {
@@ -115,10 +125,10 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, error) 
 		}
 		c, err := importer.LoadConfig(file, home)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		trusted := samePath(file, userPath)
-		return importer.FromConfig(c, trusted, user), c.Problems, nil
+		return importer.FromConfig(c, trusted, user), c.Problems, false, nil
 	}
 	file := f.file
 	if file == "" {
@@ -126,17 +136,15 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, error) 
 	}
 	k, err := importer.LoadKnownHosts(file)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	for _, s := range k.SkipSummary() {
 		notes = append(notes, "skipped "+s)
 	}
-	if f.noSSHConfig {
-		user = nil
-	} else if user != nil {
+	if user != nil {
 		notes = append(notes, user.Problems...)
 	}
-	return importer.FromKnownHosts(k, user, home), notes, nil
+	return importer.FromKnownHosts(k, user, home), notes, len(k.Skipped) > 0, nil
 }
 
 func samePath(a, b string) bool {
@@ -185,13 +193,17 @@ func (a *app) importCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	cands, notes, err := a.candidates(f)
+	return a.runImport(f)
+}
+
+func (a *app) runImport(f importFlags) error {
+	cands, notes, sourceSkipped, err := a.candidates(f)
 	if err != nil {
 		return fmt.Errorf("import: %w", err)
 	}
 	items := importer.Plan(a.s, cands, f.opts)
 	summary := map[string]int{}
-	skipped := false
+	skipped := sourceSkipped
 	for _, it := range items {
 		summary[string(it.Action)]++
 		skipped = skipped || it.Skipped()
@@ -245,19 +257,20 @@ func (a *app) printImport(f importFlags, items []importer.Item, notes []string, 
 	}
 	width := 0
 	for _, it := range items {
-		width = max(width, len(it.Path))
+		width = max(width, len(importer.Printable(it.Path)))
 	}
 	for _, it := range items {
 		mark := map[importer.Action]string{importer.Add: "+", importer.Present: "="}[it.Action]
 		if mark == "" {
 			mark = "-"
 		}
-		line := fmt.Sprintf("  %s %-*s  ", mark, width, it.Path)
+		path := importer.Printable(it.Path)
+		line := fmt.Sprintf("  %s %-*s  ", mark, width, path)
 		switch it.Action {
 		case importer.Add:
-			line += it.Address()
+			line += importer.Printable(it.Address())
 		default:
-			line += it.Reason
+			line += importer.Printable(it.Reason)
 		}
 		fmt.Fprintln(a.out, strings.TrimRight(line, " "))
 		if it.Action == importer.Add && !f.apply {
@@ -265,7 +278,7 @@ func (a *app) printImport(f importFlags, items []importer.Item, notes []string, 
 				if strings.EqualFold(o.Key, "HostName") {
 					continue
 				}
-				fmt.Fprintf(a.out, "      %s %s    from %s\n", o.Key, o.Value, o.From)
+				fmt.Fprintf(a.out, "      %s %s    from %s\n", importer.Printable(o.Key), importer.Printable(o.Value), importer.Printable(o.From))
 			}
 		}
 		if it.Action == importer.Add {
@@ -273,7 +286,7 @@ func (a *app) printImport(f importFlags, items []importer.Item, notes []string, 
 				fmt.Fprintf(a.out, "      runs a command: %s\n", strings.Join(it.Commands, ", "))
 			}
 			for _, w := range it.Warnings {
-				fmt.Fprintf(a.out, "      warning: %s\n", w)
+				fmt.Fprintf(a.out, "      warning: %s\n", importer.Printable(w))
 			}
 		}
 	}
@@ -288,6 +301,6 @@ func (a *app) printImport(f importFlags, items []importer.Item, notes []string, 
 	fmt.Fprintf(a.out, "%d %s, %d already there, %d skipped.\n", summary[string(importer.Add)], verb,
 		summary[string(importer.Present)], len(items)-summary[string(importer.Add)]-summary[string(importer.Present)])
 	for _, n := range notes {
-		fmt.Fprintln(a.out, n)
+		fmt.Fprintln(a.out, importer.Printable(n))
 	}
 }

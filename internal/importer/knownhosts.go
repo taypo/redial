@@ -1,9 +1,8 @@
 package importer
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -15,7 +14,7 @@ import (
 // the entry names one ([host]:port).
 type Endpoint struct {
 	Host string
-	Port string // "" when the entry has none (port 22)
+	Port string // "" when the entry has none (port 22); "22" when it says so
 	Line int
 }
 
@@ -58,12 +57,9 @@ func ParseKnownHosts(path string, data []byte) *KnownHosts {
 			k.Skipped[reason] = append(lines, n)
 		}
 	}
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	n := 0
-	for sc.Scan() {
-		n++
-		line := strings.TrimSpace(sc.Text())
+	for i, text := range strings.Split(string(data), "\n") {
+		n := i + 1
+		line := strings.TrimSpace(text)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -94,7 +90,7 @@ func ParseKnownHosts(path string, data []byte) *KnownHosts {
 				skip(SkipMalformed, n)
 				continue
 			}
-			key := strings.ToLower(host) + " " + port
+			key := strings.ToLower(host) + " " + port // [h]:22 is its own entry, named h:22
 			if seen[key] {
 				continue
 			}
@@ -115,11 +111,8 @@ func splitHostPort(h string) (host, port string, ok bool) {
 		}
 		host, port = h[1:end], h[end+2:]
 		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
 			return "", "", false
-		}
-		if p == 22 {
-			port = ""
 		}
 		return host, port, validHost(host)
 	}
@@ -129,6 +122,14 @@ func splitHostPort(h string) (host, port string, ok bool) {
 func validHost(h string) bool {
 	if h == "" || strings.ContainsAny(h, "[]/\\\"'") {
 		return false
+	}
+	// A colon belongs to an IPv6 address (with its zone, as in fe80::1%en0);
+	// host:port is not how known_hosts writes a port.
+	if strings.Contains(h, ":") {
+		addr, _, _ := strings.Cut(h, "%")
+		if ip := net.ParseIP(addr); ip == nil || ip.To4() != nil {
+			return false
+		}
 	}
 	for _, r := range h {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {

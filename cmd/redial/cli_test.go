@@ -380,7 +380,8 @@ func TestImportPreviewApplyRerun(t *testing.T) {
 
 func TestImportKnownHostsJSON(t *testing.T) {
 	a, out := importApp(t)
-	if code := exitCode(a.importCmd([]string{"known-hosts", "--into", "", "--json"})); code != 0 {
+	// The hashed line is skipped: exit status 2.
+	if code := exitCode(a.importCmd([]string{"known-hosts", "--into", "", "--json"})); code != 2 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	var r jsonReport
@@ -416,6 +417,22 @@ func TestImportCommandsFromAnotherFile(t *testing.T) {
 	}
 }
 
+func TestImportShowsNoEscapes(t *testing.T) {
+	a, out := importApp(t)
+	other := filepath.Join(a.home, "team.conf")
+	os.WriteFile(other, []byte("Host evil\x1b]0;pwned\x07\n    HostName 192.0.2.5\nHost ok\n    HostName 192.0.2.6\n    User a\x1b[31mred\n"), 0o600)
+	before, _ := os.ReadFile(a.s.Path)
+	if code := exitCode(a.importCmd([]string{"ssh-config", other, "--apply"})); code != 2 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if strings.ContainsRune(out.String(), 0x1b) || !strings.Contains(out.String(), `evil\x1b]0;pwned\a`) {
+		t.Fatalf("output:\n%q", out)
+	}
+	if after, _ := os.ReadFile(a.s.Path); string(after) != string(before) {
+		t.Fatalf("wrote:\n%s", after)
+	}
+}
+
 func TestImportArguments(t *testing.T) {
 	a, out := importApp(t)
 	if err := a.importCmd([]string{"--help"}); err != nil || !strings.HasPrefix(out.String(), "usage: redial import") {
@@ -433,5 +450,41 @@ func TestImportArguments(t *testing.T) {
 		if err := a.importCmd(args); err == nil || exitCode(err) != 1 {
 			t.Errorf("%q: err %v", args, err)
 		}
+	}
+}
+
+func TestImportFlagsParsedOnce(t *testing.T) {
+	// --host takes --apply as its pattern: a preview, which must not sync.
+	f, err := parseImport([]string{"ssh-config", "--host", "--apply"})
+	if err != nil || f.apply || len(f.opts.Hosts) != 1 || f.opts.Hosts[0] != "--apply" {
+		t.Fatalf("%+v %v", f, err)
+	}
+	for _, args := range [][]string{{"ssh-config", "--apply=false"}, {"ssh-config", "--json=1"}} {
+		if _, err := parseImport(args); err == nil || !strings.Contains(err.Error(), "takes no value") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	// run refuses a bad import before reading or syncing anything.
+	var out, errOut bytes.Buffer
+	if err := run([]string{"import", "ssh-config", "--apply=false"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "takes no value") {
+		t.Fatalf("run: %v", err)
+	}
+	out.Reset()
+	if err := run([]string{"import", "--help"}, &out, &errOut); err != nil || !strings.HasPrefix(out.String(), "usage: redial import") {
+		t.Fatalf("run help: %v %q", err, out.String())
+	}
+}
+
+func TestImportNoSSHConfigSkipsIt(t *testing.T) {
+	a, out := importApp(t)
+	cfg := filepath.Join(a.home, ".ssh", "config")
+	os.Remove(cfg)
+	os.Mkdir(cfg, 0o700) // unreadable as a file
+	if err := a.importCmd([]string{"known-hosts"}); err == nil {
+		t.Fatal("a broken ~/.ssh/config should stop a resolving import")
+	}
+	out.Reset()
+	if code := exitCode(a.importCmd([]string{"known-hosts", "--no-ssh-config"})); code != 2 || !strings.Contains(out.String(), "+ imported/db.corp") {
+		t.Fatalf("exit %d\n%s", code, out)
 	}
 }

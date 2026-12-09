@@ -197,7 +197,19 @@ func newCopyForm(n *session.Node, user *importer.Config) *hostForm {
 	f.inputs[0].SetValue(n.Name)
 	var dirs []sshconfig.DirectiveKV
 	if user.HasName(n.Name) {
-		dirs = importer.ForName(user, n.Name).Directives()
+		c := importer.ForName(user, n.Name)
+		dirs = c.Directives()
+		// The form adds RequestTTY yes to a RemoteCommand that has none;
+		// keep what ssh used instead.
+		if c.Get("RemoteCommand") != "" && c.Get("RequestTTY") == "" {
+			tty := "auto"
+			for _, d := range c.Deferred {
+				if strings.EqualFold(d.Key, "RequestTTY") {
+					tty = d.Value
+				}
+			}
+			dirs = append(dirs, sshconfig.DirectiveKV{Key: "RequestTTY", Value: tty})
+		}
 	} else {
 		dirs = n.Block.Directives()
 		if n.Block.Get("HostName") == "" {

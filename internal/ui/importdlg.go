@@ -59,7 +59,11 @@ func (m *Model) openImport(knownHosts bool) {
 		notes = append(notes, user.Problems...)
 	}
 	if len(cands) == 0 {
-		m.fail("No hosts to import in " + source)
+		msg := "No hosts to import in " + source
+		if len(notes) > 0 {
+			msg += " (" + importer.Printable(strings.Join(notes, "; ")) + ")"
+		}
+		m.fail(msg)
 		return
 	}
 	// known_hosts lists every address ever reached, often hundreds: start
@@ -132,7 +136,8 @@ func (d *importDialog) chosen() []importer.Item {
 func (d *importDialog) update(m *Model, msg tea.Msg) tea.Cmd {
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
-		return nil
+		// A paste and the like go to the field that has the keys.
+		return d.edit(m, msg)
 	}
 	d.err = ""
 	switch k.String() {
@@ -181,6 +186,11 @@ func (d *importDialog) update(m *Model, msg tea.Msg) tea.Cmd {
 		d.confirm(m)
 		return nil
 	}
+	return d.edit(m, msg)
+}
+
+// edit passes msg to the focused field and works out what changed.
+func (d *importDialog) edit(m *Model, msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	if d.onFold {
 		before := d.folder.Value()
@@ -246,7 +256,7 @@ func (d *importDialog) view(w, h int) string {
 	}
 	var foot []string
 	for _, n := range d.notes {
-		for _, l := range wrapText(n, inner) {
+		for _, l := range wrapText(importer.Printable(n), inner) {
 			foot = append(foot, stDim.Render(l))
 		}
 	}
@@ -265,7 +275,7 @@ func (d *importDialog) view(w, h int) string {
 	start := min(max(0, d.cursor-room+1), max(0, len(d.visible)-room))
 	nameW := 0
 	for _, i := range d.visible {
-		nameW = max(nameW, len(d.items[i].Path))
+		nameW = max(nameW, len(importer.Printable(d.items[i].Path)))
 	}
 	nameW = min(nameW, inner/2)
 	for j := start; j < min(len(d.visible), start+room); j++ {
@@ -283,7 +293,7 @@ func (d *importDialog) view(w, h int) string {
 				detail += "  ⚠ " + it.Warnings[0]
 			}
 		}
-		l := " " + mark + " " + pad(ansi.Truncate(it.Path, nameW, "…"), nameW) + "  " + detail
+		l := " " + mark + " " + pad(ansi.Truncate(importer.Printable(it.Path), nameW, "…"), nameW) + "  " + importer.Printable(detail)
 		l = ansi.Truncate(l, inner, "…")
 		switch {
 		case j == d.cursor:
