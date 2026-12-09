@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.0.0](https://github.com/taypo/redial/compare/v0.9.0...v1.0.0) (2026-12-09)
+## [1.0.0](https://github.com/taypo/redial/compare/0.9...v1.0.0) (2026-12-09)
 
 
 ### ⚠ BREAKING CHANGES
