@@ -488,3 +488,69 @@ func TestImportNoSSHConfigSkipsIt(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 }
+
+func TestImportTwiceWithSessionsIncluded(t *testing.T) {
+	a, out := importApp(t)
+	os.WriteFile(filepath.Join(a.home, ".ssh", "config"), []byte("Include "+a.s.Path+"\nHost app\n    HostName 192.0.2.30\n"), 0o600)
+	for run := 1; run <= 2; run++ {
+		out.Reset()
+		if code := exitCode(a.importCmd([]string{"ssh-config", "--apply", "--include-duplicates"})); code != 0 {
+			t.Fatalf("run %d: exit %d\n%s", run, code, out)
+		}
+		s, _ := session.Load(a.s.Path)
+		a.s = s
+	}
+	data, _ := os.ReadFile(a.s.Path)
+	if strings.Count(string(data), "Host imported/") != 1 || !strings.Contains(out.String(), "0 imported, 1 already there") {
+		t.Fatalf("file:\n%s\noutput:\n%s", data, out)
+	}
+}
+
+func TestImportCountsSkippedLines(t *testing.T) {
+	a, out := importApp(t)
+	os.WriteFile(filepath.Join(a.home, ".ssh", "known_hosts"), []byte("|1|a=|b= ssh-ed25519 AAAA\n|1|c=|d= ssh-ed25519 AAAA\n"), 0o600)
+	if code := exitCode(a.importCmd([]string{"known-hosts"})); code != 2 || !strings.Contains(out.String(), "0 to import, 0 already there, 0 skipped; 2 lines of the file skipped.") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	out.Reset()
+	a.importCmd([]string{"known-hosts", "--json"})
+	var r jsonReport
+	json.Unmarshal(out.Bytes(), &r)
+	if r.Summary["skipped-lines"] != 2 {
+		t.Fatalf("summary %v", r.Summary)
+	}
+}
+
+func TestImportEscapesFolder(t *testing.T) {
+	a, out := importApp(t)
+	a.importCmd([]string{"ssh-config", "--into", "x\x1b[2J"})
+	if strings.ContainsRune(out.String(), 0x1b) {
+		t.Fatalf("%q", out)
+	}
+}
+
+func TestImportPreviewDoesNotSync(t *testing.T) {
+	home := t.TempDir()
+	for k, v := range map[string]string{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, "c"), "XDG_STATE_HOME": filepath.Join(home, "s"), "XDG_DATA_HOME": filepath.Join(home, "d")} {
+		t.Setenv(k, v)
+	}
+	os.MkdirAll(filepath.Join(home, "c", "redial"), 0o700)
+	os.WriteFile(filepath.Join(home, "c", "redial", "config.toml"), []byte("sync = \"git@example.com:demo/hosts.git\"\n"), 0o600)
+	os.MkdirAll(filepath.Join(home, ".ssh"), 0o700)
+	os.WriteFile(filepath.Join(home, ".ssh", "config"), []byte("Host app\n    HostName 192.0.2.30\n"), 0o600)
+	var out, errOut bytes.Buffer
+	// --host takes --apply as its pattern: a preview, so no sync at all
+	// (the sync clone is missing, which a sync would report).
+	run([]string{"import", "ssh-config", "--host", "--apply"}, &out, &errOut)
+	if strings.Contains(errOut.String(), "syncs with") {
+		t.Fatalf("preview tried to sync: %s", errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "c", "redial", "sessions")); err == nil {
+		t.Fatal("preview wrote the sessions file")
+	}
+	errOut.Reset()
+	run([]string{"import", "ssh-config", "--apply"}, &out, &errOut)
+	if !strings.Contains(errOut.String(), "syncs with") {
+		t.Fatalf("apply did not sync: %q", errOut.String())
+	}
+}

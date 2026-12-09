@@ -79,6 +79,9 @@ type hostForm struct {
 	otherOrig map[string][]sshconfig.DirectiveKV
 	// after is the host a duplicate goes after, by path; "" otherwise.
 	after string
+	// deferred are the values ~/.ssh/config gives every host that a copied
+	// host left to ssh: written on it when its folder would overrule them.
+	deferred []importer.Option
 }
 
 func newForm(mode formMode, editing *session.Node) *hostForm {
@@ -199,6 +202,7 @@ func newCopyForm(n *session.Node, user *importer.Config) *hostForm {
 	if user.HasName(n.Name) {
 		c := importer.ForName(user, n.Name)
 		dirs = c.Directives()
+		f.deferred = c.Deferred
 		// The form adds RequestTTY yes to a RemoteCommand that has none;
 		// keep what ssh used instead.
 		if c.Get("RemoteCommand") != "" && c.Get("RequestTTY") == "" {
@@ -563,6 +567,7 @@ func (f *hostForm) submit(m *Model) tea.Cmd {
 		if f.after != "" {
 			after = m.s.Find(f.after)
 		}
+		dirs = keepDeferred(dirs, f.deferred, m.s.InheritedAt(f.name()))
 		n, err := m.s.AddHostAfter(f.name(), dirs, after)
 		if err != nil {
 			f.err = err.Error()
@@ -744,4 +749,24 @@ func hints(w int, hs [][2]string) string {
 		parts = append(parts, stKey.Render(h[0])+" "+stDim.Render(h[1]))
 	}
 	return ansi.Truncate(strings.Join(parts, "   "), w, "")
+}
+
+// keepDeferred adds the values ~/.ssh/config gives every host that the
+// folder defaults would overrule, unless the form sets them itself: a
+// copied host then connects as it did.
+func keepDeferred(dirs []sshconfig.DirectiveKV, deferred []importer.Option, inherited []sshconfig.DirectiveKV) []sshconfig.DirectiveKV {
+	sets := func(list []sshconfig.DirectiveKV, key string) bool {
+		for _, d := range list {
+			if importer.Slot(d.Key) == importer.Slot(key) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, d := range deferred {
+		if sets(inherited, d.Key) && !sets(dirs, d.Key) {
+			dirs = append(dirs, d.DirectiveKV)
+		}
+	}
+	return dirs
 }

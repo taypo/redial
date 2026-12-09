@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/taypo/redial/internal/session"
 	"github.com/taypo/redial/internal/state"
 )
 
@@ -185,5 +186,44 @@ func TestImportPickerPasteAndEscapes(t *testing.T) {
 	m.Update(tea.PasteMsg{Content: "pasted"})
 	if d.folder.Value() != "pasted" || d.items[0].Path != "pasted/web.corp" {
 		t.Fatalf("paste into the folder: %q, %q", d.folder.Value(), d.items[0].Path)
+	}
+}
+
+func TestImportPickerClaimsTickedOnly(t *testing.T) {
+	m, _ := newModel(t, state.State{})
+	writeHome(t, m, "known_hosts", "db1 ssh-ed25519 AAAA\n")
+	writeHome(t, m, "config", "Host db1 db2\n\tHostName 192.0.2.77\n")
+	d := openImportFrom(t, m, false)
+	// Both ticked: the second is a duplicate of the first.
+	if d.items[1].Action != "duplicate" {
+		t.Fatalf("%+v", d.items[1])
+	}
+	// Unticking db1 frees the address: db2, ticked from the start, is
+	// now the one imported.
+	m.Update(ctrlA)
+	if d.items[1].Action != "add" || len(d.chosen()) != 1 || d.chosen()[0].Name != "db2" {
+		t.Fatalf("db2: %s, chosen %d", d.items[1].Action, len(d.chosen()))
+	}
+	// Ticking db1 again takes the address back.
+	m.Update(space)
+	if d.items[1].Action != "duplicate" || d.chosen()[0].Name != "db1" {
+		t.Fatalf("db1 ticked again: %s", d.items[1].Action)
+	}
+}
+
+func TestCopyIntoFolderKeepsRoute(t *testing.T) {
+	m, _ := newModel(t, state.State{})
+	cfg := "Host *\n\tProxyJump j1\nHost box\n\tHostName 192.0.2.41\n"
+	writeHome(t, m, "config", cfg)
+	ext := sshconfigParse(cfg)
+	m.s.SetExternal([]session.External{{Name: "box", Block: ext.Find("box")}})
+	os.WriteFile(m.s.Path, []byte(fileContent(t, m)+"\nHost direct/*\n\tProxyCommand none\n"), 0o600)
+	m.reload()
+	m.selectPath("ssh config/box")
+	press(m, "e")
+	m.overlay.(*hostForm).inputs[0].SetValue("direct/box")
+	press(m, "enter")
+	if got := fileContent(t, m); !strings.Contains(got, "Host direct/box\n\tHostName 192.0.2.41\n\tProxyJump j1\n") {
+		t.Fatalf("file:\n%s", got)
 	}
 }

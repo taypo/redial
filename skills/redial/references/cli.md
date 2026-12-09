@@ -86,10 +86,10 @@ as, own or from the folder; empty means the local login), `from`, `options`
 | `present` | Already in redial with the same settings |
 | `name-taken` | The name holds another host; `--rename` gives `name-2` |
 | `duplicate` | A redial host reaches the same HostName, port and user; `--include-duplicates` imports it anyway |
-| `commands` | From another file and runs a program or loads a library (`ProxyCommand`, `PKCS11Provider`...); needs `--allow-commands` |
-| `invalid` | A name or setting redial cannot hold, an option this ssh does not know, or settings `-o` cannot pass on |
+| `commands` | From another file and runs a program or loads a library (`ProxyCommand`, `PKCS11Provider`, a `ProxyJump` that is not plain hops...); needs `--allow-commands` |
+| `invalid` | A name or setting redial cannot hold, a block the local ssh refuses, or settings `-o` cannot pass on |
 
-Existing hosts are never changed. Exit status 2 when an item is neither
+Hosts of the sessions file, when `~/.ssh/config` includes it, are not offered again. Existing hosts are never changed. Exit status 2 when an item is neither
 `add` nor `present`, or when lines of the file were skipped (hashed
 known_hosts names...).
 

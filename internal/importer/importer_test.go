@@ -13,6 +13,7 @@ import (
 
 	"github.com/taypo/redial/internal/connect"
 	"github.com/taypo/redial/internal/session"
+	"github.com/taypo/redial/internal/sshconfig"
 )
 
 // userConfig is a ~/.ssh/config in the shape the issue describes: wildcard
@@ -518,6 +519,10 @@ func TestSSHSeesTheSameCases(t *testing.T) {
 		{name: "Host * beats a folder default",
 			config:   "Host *\n    User global\n    ForwardAgent no\nHost app\n    HostName 192.0.2.9\n",
 			sessions: "Host imp/*\n    User folderuser\n    ForwardAgent yes\n", into: "imp"},
+		{name: "SendEnv removal that Host * does not send",
+			config: "Host *\n    SendEnv LANG\nHost app\n    SendEnv FOO -LC_*\n"},
+		{name: "IdentityFile2 is IdentityFile",
+			config: "Host *\n    IdentityFile2 ~/.ssh/g\nHost app\n    IdentityFile ~/.ssh/s\n"},
 		{name: "known_hosts ports win over the config",
 			config:     "Host app\n    Port 2200\nHost *.corp\n    User me\n    ProxyJump bastion\n",
 			knownHosts: "[app]:2222 ssh-ed25519 AAAA\n[app]:22 ssh-ed25519 AAAA\napp ssh-ed25519 AAAA\nfe80::1%en0 ssh-ed25519 AAAA\nx.corp ssh-ed25519 AAAA\n"},
@@ -614,8 +619,13 @@ func TestSendEnvRemovalIsReported(t *testing.T) {
 	if got := actions(items); !reflect.DeepEqual(got, []string{"app invalid", "other add"}) {
 		t.Fatalf("%q", got)
 	}
-	if !strings.Contains(items[0].Reason, "SendEnv removes") {
+	if !strings.Contains(items[0].Reason, "SendEnv") {
 		t.Errorf("reason %q", items[0].Reason)
+	}
+	// Host * removing LANG after -o has sent it: also reported.
+	c2 := loadConfig(t, home, "Host *\n    SendEnv -LANG\nHost app\n    SendEnv LANG\n")
+	if got := actions(Plan(loadSessions(t, ""), FromConfig(c2, true, c2), Options{})); got[0] != "app invalid" {
+		t.Errorf("removal in Host *: %q", got)
 	}
 	// From another file every value is carried: nothing to report.
 	if got := actions(Plan(loadSessions(t, ""), FromConfig(c, false, nil), Options{})); got[0] != "app add" {
@@ -770,3 +780,124 @@ func TestIncludeRules(t *testing.T) {
 		t.Errorf("team.conf names %v problems %q", other.Names(), other.Problems)
 	}
 }
+
+func TestSavedBlocksKeepSSHWorkingForOthers(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh")
+	}
+	home := t.TempDir()
+	src := write(t, filepath.Join(home, "team.conf"), "IgnoreUnknown ExampleUnknown\nHost app\n    HostName 192.0.2.1\n    ExampleUnknown 1\nHost bad\n    HostName 192.0.2.2\n    Port invalid\nHost odd\n    HostName 192.0.2.3\n    NoSuchOptionHere 1\n")
+	c, err := LoadConfig(src, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cands := FromConfig(c, false, nil)
+	s := loadSessions(t, "")
+	items := Plan(s, cands, Options{Into: "imp"})
+	if got := actions(items); !reflect.DeepEqual(got, []string{"imp/app add", "imp/bad invalid", "imp/odd invalid"}) {
+		t.Fatalf("%q", got)
+	}
+	if !strings.Contains(items[1].Reason, "ssh refuses it") || !strings.Contains(strings.Join(items[0].Warnings, " "), "ExampleUnknown left out") {
+		t.Fatalf("bad: %q; app warnings %q", items[1].Reason, items[0].Warnings)
+	}
+	if _, err := Apply(s, items); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// ~/.ssh/config including the sessions file still works for a host
+	// that has nothing to do with the import.
+	inc := write(t, filepath.Join(home, "inc.conf"), "Include "+s.Path+"\nHost other\n    HostName 192.0.2.99\n")
+	if out, err := exec.Command("ssh", "-G", "-F", inc, "other").CombinedOutput(); err != nil {
+		t.Fatalf("ssh -G other: %v\n%s", err, out)
+	}
+}
+
+func TestJumpFromAnotherFile(t *testing.T) {
+	home := t.TempDir()
+	src := write(t, filepath.Join(home, "team.conf"), "Host a\n    ProxyJump me@jump.example.com:2222,[2001:db8::1]:22\nHost b\n    ProxyJump jump;touch${IFS}x\nHost c\n    ProxyJump none\n")
+	c, _ := LoadConfig(src, home)
+	got := actions(Plan(loadSessions(t, ""), FromConfig(c, false, nil), Options{}))
+	if want := []string{"a add", "b commands", "c add"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestPathWithControlCharacter(t *testing.T) {
+	got := actions(Plan(loadSessions(t, ""), []Candidate{cand("a", "HostName", "192.0.2.1")}, Options{Into: "x\x1b[2J"}))
+	if got[0] != "x\x1b[2J/a invalid" {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestDuplicatesUseWhatTheConnectionUses(t *testing.T) {
+	// Host * of the sessions file gives the import port 2222; old says 22.
+	s := loadSessions(t, "Host old\n    HostName 192.0.2.1\n    Port 22\n\nHost *\n    Port 2222\n")
+	if got := actions(Plan(s, []Candidate{cand("x", "HostName", "192.0.2.1")}, Options{})); got[0] != "x add" {
+		t.Errorf("sessions Host *: %q", got)
+	}
+	// ~/.ssh/config gives every host port 2200: old2 reaches 2200 as well.
+	s = loadSessions(t, "Host old2\n    HostName 192.0.2.5\n")
+	defaults := []Option{{DirectiveKV: sshconfigKV("Port", "2200")}}
+	if got := actions(Plan(s, []Candidate{cand("y", "HostName", "192.0.2.5", "Port", "2200")}, Options{Defaults: defaults})); got[0] != "y duplicate" {
+		t.Errorf("config defaults: %q", got)
+	}
+}
+
+func TestSkipFile(t *testing.T) {
+	home := t.TempDir()
+	sessions := write(t, filepath.Join(home, "sessions"), "Host imported/app\n    HostName 192.0.2.1\n")
+	c := loadConfig(t, home, "Include "+sessions+"\nHost app\n    HostName 192.0.2.1\n")
+	c.SkipFile(sessions)
+	if n := c.Names(); len(n) != 1 || n[0].Name != "app" {
+		t.Errorf("names %v", n)
+	}
+}
+
+func TestClaimOnlyTicked(t *testing.T) {
+	s := loadSessions(t, "")
+	two := []Candidate{cand("a", "HostName", "192.0.2.9"), cand("b", "HostName", "192.0.2.9")}
+	got := actions(Plan(s, two, Options{Claim: func(name string) bool { return name == "b" }}))
+	if want := []string{"a add", "b add"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+	got = actions(Plan(s, two, Options{Claim: func(string) bool { return true }}))
+	if want := []string{"a add", "b duplicate"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestMatchBeforeHostName(t *testing.T) {
+	home := t.TempDir()
+	c := loadConfig(t, home, "Match host app\n    Port 2223\nHost app\n    HostName db.example.test\n")
+	if w := byName(FromConfig(c, false, nil), "app").Warnings; len(w) != 1 {
+		t.Errorf("warnings %q", w)
+	}
+}
+
+func TestFileChecks(t *testing.T) {
+	home := t.TempDir()
+	write(t, filepath.Join(home, ".ssh", "conf", ".hidden", "hosts.conf"), "Host hidden\n")
+	write(t, filepath.Join(home, ".ssh", "conf", "shown", "hosts.conf"), "Host shown\n")
+	c := loadConfig(t, home, "Include conf/*/hosts.conf\n")
+	if n := c.Names(); len(n) != 1 || n[0].Name != "shown" {
+		t.Errorf("names %v", n)
+	}
+	cfg := filepath.Join(home, ".ssh", "config")
+	os.Chmod(cfg, 0o664)
+	if _, err := LoadConfig(cfg, home); err == nil || !strings.Contains(err.Error(), "bad permissions") {
+		t.Errorf("group-writable ~/.ssh/config: %v", err)
+	}
+	fifo := filepath.Join(home, "kh")
+	syscall.Mkfifo(fifo, 0o600)
+	if _, err := LoadKnownHosts(fifo); err == nil {
+		t.Error("a FIFO known_hosts was read")
+	}
+	k := ParseKnownHosts("kh", []byte("::ffff:192.0.2.1 ssh-ed25519 AAAA\n"))
+	if len(k.Endpoints) != 1 {
+		t.Errorf("IPv4-mapped IPv6: %+v", k)
+	}
+}
+
+func sshconfigKV(k, v string) sshconfig.DirectiveKV { return sshconfig.DirectiveKV{Key: k, Value: v} }

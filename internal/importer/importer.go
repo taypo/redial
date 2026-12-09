@@ -2,7 +2,9 @@ package importer
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,10 +80,31 @@ func FromConfig(c *Config, trusted bool, user *Config) []Candidate {
 			w := jumpWarnings(cand, c, user)
 			cand.Warnings = append(cand.Warnings, w...)
 			cand.JumpUnresolved = len(w) > 0
+			// ssh builds a shell command from ProxyJump when it reads it
+			// from a file: anything but plain hops runs like ProxyCommand.
+			if j := cand.Get("ProxyJump"); j != "" && !plainJump(j) {
+				cand.Commands = append(cand.Commands, "ProxyJump")
+			}
 		}
 		out = append(out, cand)
 	}
+	checkWithSSH(out)
 	return out
+}
+
+var hopRE = regexp.MustCompile(`^(ssh://)?([A-Za-z0-9._-]+@)?(\[[0-9A-Fa-f:.]+(%[A-Za-z0-9._-]+)?\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$`)
+
+// plainJump reports a ProxyJump of plain [user@]host[:port] hops, or none.
+func plainJump(v string) bool {
+	if strings.EqualFold(v, "none") {
+		return true
+	}
+	for _, hop := range strings.Split(v, ",") {
+		if !hopRE.MatchString(hop) {
+			return false
+		}
+	}
+	return true
 }
 
 // ForName resolves one name of the user's ~/.ssh/config as FromConfig
@@ -124,6 +147,94 @@ func FromKnownHosts(k *KnownHosts, user *Config, home string) []Candidate {
 			cand.Warnings = append(cand.Warnings, matchWarning(user))
 		}
 		out = append(out, cand)
+	}
+	checkWithSSH(out)
+	return out
+}
+
+// checkWithSSH has the ssh on this machine read each host's block as it
+// would be written, on its own: an option it does not know or a value it
+// refuses would stop ssh for every host once the sessions file is
+// included in ~/.ssh/config. Options the source tells ssh to ignore, and
+// this ssh does not know, are left out instead.
+func checkWithSSH(cands []Candidate) {
+	for i := range cands {
+		c := &cands[i]
+		ignore := c.Get("IgnoreUnknown")
+		if ignore == "" {
+			ignore = get(c.Deferred, "IgnoreUnknown")
+		}
+		if ignore == "" {
+			continue
+		}
+		pats := lowerAll(strings.Split(ignore, ","))
+		var kept []Option
+		for _, o := range c.Options {
+			k := strings.ToLower(o.Key)
+			if !knownKeys[k] && sshconfig.MatchList(pats, k) && !sshKnows(k) {
+				c.Warnings = append(c.Warnings, o.Key+" left out: this ssh does not know it, and the source ignores it")
+				continue
+			}
+			kept = append(kept, o)
+		}
+		c.Options = kept
+	}
+	blocks := make([][]sshconfig.DirectiveKV, len(cands))
+	for i, c := range cands {
+		blocks[i] = c.Directives()
+	}
+	for i, err := range sshValidate(blocks) {
+		if err != "" && cands[i].Conflict == "" {
+			cands[i].Conflict = "ssh refuses it: " + err
+		}
+	}
+}
+
+// sshValidate returns, for each block, what the ssh on this machine says
+// against it, or "". All blocks are read at once first; only when that
+// fails is each one read alone. Without ssh, nothing is checked.
+var sshValidate = func(blocks [][]sshconfig.DirectiveKV) []string {
+	out := make([]string, len(blocks))
+	if _, err := exec.LookPath("ssh"); err != nil || len(blocks) == 0 {
+		return out
+	}
+	check := func(bs [][]sshconfig.DirectiveKV) string {
+		f, err := os.CreateTemp("", "redial-import-*")
+		if err != nil {
+			return ""
+		}
+		defer os.Remove(f.Name())
+		var b strings.Builder
+		for i, dirs := range bs {
+			fmt.Fprintf(&b, "Host redial-import-check-%d\n", i)
+			for _, d := range dirs {
+				fmt.Fprintf(&b, "    %s %s\n", d.Key, d.Value)
+			}
+		}
+		_, werr := f.WriteString(b.String())
+		if cerr := f.Close(); werr != nil || cerr != nil {
+			return ""
+		}
+		msg, err := exec.Command("ssh", "-G", "-F", f.Name(), "redial-import-unrelated").CombinedOutput()
+		if err == nil {
+			return ""
+		}
+		line := strings.TrimSpace(string(msg))
+		if l, _, ok := strings.Cut(line, "\n"); ok {
+			line = l
+		}
+		if _, after, ok := strings.Cut(line, ": line "); ok {
+			if _, rest, ok := strings.Cut(after, ": "); ok {
+				line = rest
+			}
+		}
+		return strings.TrimSuffix(line, ".")
+	}
+	if check(blocks) == "" {
+		return out
+	}
+	for i, b := range blocks {
+		out[i] = check([][]sshconfig.DirectiveKV{b})
 	}
 	return out
 }
@@ -312,6 +423,13 @@ type Options struct {
 	Rename            bool     // give a taken name a free one (name-2...)
 	IncludeDuplicates bool     // import hosts whose address redial already has
 	AllowCommands     bool     // import hosts from other files that run commands
+	// Defaults are what ~/.ssh/config gives every host (see Globals), for
+	// telling which addresses redial already reaches.
+	Defaults []Option
+	// Claim reports whether a host planned to be added takes its name and
+	// address from the ones after it; nil means every one does. The TUI
+	// claims only the ticked hosts.
+	Claim func(name string) bool
 }
 
 // planner keeps what a batch has claimed so far, so that the plan never
@@ -348,7 +466,7 @@ func (p *planner) claim(path string) {
 // name, or why not. Nothing is changed.
 func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 	into := strings.Trim(strings.TrimSpace(o.Into), "/")
-	endpoints := existingEndpoints(s)
+	endpoints := existingEndpoints(s, o.Defaults)
 	pl := &planner{s: s, hosts: map[string]bool{}, folders: map[string]bool{}}
 	var out []Item
 	for _, c := range cands {
@@ -361,7 +479,7 @@ func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 		}
 		// A folder default would overrule what Host * decides for the
 		// host: write that value on the host itself.
-		inherited := folderOptions(s, it.Path)
+		inherited := inheritedAt(s, it.Path)
 		it.Options = append([]Option(nil), c.Options...)
 		for _, d := range c.Deferred {
 			if hasSlot(inherited, d.Key) {
@@ -375,11 +493,14 @@ func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 			if v := get(inherited, key); v != "" {
 				return v
 			}
-			return get(c.Deferred, key)
+			if v := get(c.Deferred, key); v != "" {
+				return v
+			}
+			return get(o.Defaults, key)
 		}
 		it.User = effective("User")
 		switch {
-		case hasControl(c.Name) || controlValue(it.Options):
+		case hasControl(it.Path) || controlValue(it.Options):
 			it.Action, it.Reason = Invalid, "holds a control character"
 		case c.Conflict != "":
 			it.Action, it.Reason = Invalid, c.Conflict
@@ -414,7 +535,7 @@ func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 			it.Action = Commands
 			it.Reason = "runs a program (" + strings.Join(c.Commands, ", ") + "); use --allow-commands to import it"
 		}
-		if it.Action == Add {
+		if it.Action == Add && (o.Claim == nil || o.Claim(c.Name)) {
 			pl.claim(it.Path)
 			endpoints.add(it.Get("HostName"), effective("Port"), it.User, it.Path)
 		}
@@ -521,19 +642,43 @@ func sameDirectives(a, b []sshconfig.DirectiveKV) bool {
 	return true
 }
 
-// folderOptions are the folder defaults a host at path gets, nearest
-// folder first.
-func folderOptions(s *session.Sessions, path string) []Option {
+// inheritedAt is what a new host at path takes from folder defaults and
+// other wildcard blocks of the sessions file, as redial passes it.
+func inheritedAt(s *session.Sessions, path string) []Option {
 	var out []Option
-	for p := parent(path); p != ""; p = parent(p) {
-		if b := s.FolderSettings(p); b != nil {
-			for _, d := range b.Directives() {
-				out = append(out, Option{DirectiveKV: d})
-			}
-		}
+	for _, d := range s.InheritedAt(path) {
+		out = append(out, Option{DirectiveKV: d})
 	}
 	return out
 }
+
+// Globals are the values the config gives every host (Host *, Match all,
+// lines above the first Host), first value of each setting.
+func (c *Config) Globals() []Option {
+	if c == nil {
+		return nil
+	}
+	var out []Option
+	seen := map[string]bool{}
+	for _, e := range c.entries {
+		if e.inMatch || !e.global() {
+			continue
+		}
+		k := slot(e.key)
+		if !multiValued[k] {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+		}
+		out = append(out, Option{DirectiveKV: sshconfig.DirectiveKV{Key: e.key, Value: e.value}, From: e.from})
+	}
+	return out
+}
+
+// Slot is the setting an ssh keyword sets: aliases, and ProxyJump with
+// ProxyCommand, share one.
+func Slot(key string) string { return slot(key) }
 
 func hasSlot(opts []Option, key string) bool {
 	for _, o := range opts {
@@ -568,9 +713,6 @@ func init() {
 		streamlocalbindunlink stricthostkeychecking syslogfacility tag tcpkeepalive tunnel tunneldevice
 		updatehostkeys user userknownhostsfile verifyhostkeydns visualhostkey warnweakcrypto
 		xauthlocation`) {
-		knownKeys[k] = true
-	}
-	for k := range slots {
 		knownKeys[k] = true
 	}
 }
@@ -645,7 +787,7 @@ func (e endpointSet) find(host, port, user string) string {
 	return ""
 }
 
-func existingEndpoints(s *session.Sessions) endpointSet {
+func existingEndpoints(s *session.Sessions, defaults []Option) endpointSet {
 	out := endpointSet{}
 	var walk func(n *session.Node)
 	walk = func(n *session.Node) {
@@ -676,6 +818,13 @@ func existingEndpoints(s *session.Sessions) endpointSet {
 			}
 			if host == "" {
 				host = ch.Path()
+			}
+			// What ~/.ssh/config gives every host fills in the rest.
+			if port == "" {
+				port = get(defaults, "Port")
+			}
+			if user == "" {
+				user = get(defaults, "User")
 			}
 			k := addressKey(host, port)
 			out[k] = append(out[k], endpoint{user: user, path: ch.Path()})

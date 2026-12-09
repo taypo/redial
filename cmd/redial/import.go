@@ -103,7 +103,10 @@ func parseImport(args []string) (importFlags, error) {
 
 // candidates reads the source and returns its hosts, and notes about what
 // it could not use.
-func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, bool, error) {
+// candidates reads the source; it returns its hosts, notes about what it
+// could not use, the number of lines of the source skipped, and what
+// ~/.ssh/config gives every host.
+func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, int, []importer.Option, error) {
 	home := a.home
 	userPath := filepath.Join(home, ".ssh", "config")
 	var user *importer.Config
@@ -112,23 +115,33 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, bool, e
 		user, err = importer.LoadConfig(userPath, home)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				return nil, nil, false, err
+				return nil, nil, 0, nil, err
 			}
 			user = nil
 		}
 	}
+	if user != nil {
+		// When ~/.ssh/config includes the sessions file, its hosts are
+		// redial's own: offering them would import them again.
+		user.SkipFile(a.s.Path)
+	}
+	defaults := user.Globals()
 	var notes []string
 	if f.source == "ssh-config" {
 		file := f.file
 		if file == "" {
 			file = userPath
 		}
-		c, err := importer.LoadConfig(file, home)
-		if err != nil {
-			return nil, nil, false, err
-		}
 		trusted := samePath(file, userPath)
-		return importer.FromConfig(c, trusted, user), c.Problems, false, nil
+		c := user
+		if !trusted || c == nil {
+			var err error
+			if c, err = importer.LoadConfig(file, home); err != nil {
+				return nil, nil, 0, nil, err
+			}
+			c.SkipFile(a.s.Path)
+		}
+		return importer.FromConfig(c, trusted, user), c.Problems, 0, defaults, nil
 	}
 	file := f.file
 	if file == "" {
@@ -136,7 +149,7 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, bool, e
 	}
 	k, err := importer.LoadKnownHosts(file)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, 0, nil, err
 	}
 	for _, s := range k.SkipSummary() {
 		notes = append(notes, "skipped "+s)
@@ -144,7 +157,11 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, bool, e
 	if user != nil {
 		notes = append(notes, user.Problems...)
 	}
-	return importer.FromKnownHosts(k, user, home), notes, len(k.Skipped) > 0, nil
+	lines := 0
+	for _, l := range k.Skipped {
+		lines += len(l)
+	}
+	return importer.FromKnownHosts(k, user, home), notes, lines, defaults, nil
 }
 
 func samePath(a, b string) bool {
@@ -197,13 +214,17 @@ func (a *app) importCmd(args []string) error {
 }
 
 func (a *app) runImport(f importFlags) error {
-	cands, notes, sourceSkipped, err := a.candidates(f)
+	cands, notes, lines, defaults, err := a.candidates(f)
 	if err != nil {
-		return fmt.Errorf("import: %w", err)
+		return errors.New("import: " + importer.Printable(err.Error()))
 	}
+	f.opts.Defaults = defaults
 	items := importer.Plan(a.s, cands, f.opts)
 	summary := map[string]int{}
-	skipped := sourceSkipped
+	if lines > 0 {
+		summary["skipped-lines"] = lines
+	}
+	skipped := lines > 0
 	for _, it := range items {
 		summary[string(it.Action)]++
 		skipped = skipped || it.Skipped()
@@ -212,7 +233,7 @@ func (a *app) runImport(f importFlags) error {
 	if f.apply && summary[string(importer.Add)] > 0 {
 		n, err := importer.Apply(a.s, items)
 		if err != nil {
-			return fmt.Errorf("import: %w", err)
+			return errors.New("import: " + importer.Printable(err.Error()))
 		}
 		if err := a.s.Save(); err != nil {
 			return err
@@ -251,7 +272,7 @@ func displayFolder(into string) string {
 }
 
 func (a *app) printImport(f importFlags, items []importer.Item, notes []string, summary map[string]int) {
-	into := displayFolder(strings.Trim(f.opts.Into, "/"))
+	into := importer.Printable(displayFolder(strings.Trim(f.opts.Into, "/")))
 	if !f.apply {
 		fmt.Fprintf(a.out, "Preview: importing %s into %s (nothing is written; add --apply to import)\n\n", f.source, into)
 	}
@@ -298,8 +319,12 @@ func (a *app) printImport(f importFlags, items []importer.Item, notes []string, 
 	if f.apply {
 		verb = "imported"
 	}
-	fmt.Fprintf(a.out, "%d %s, %d already there, %d skipped.\n", summary[string(importer.Add)], verb,
+	line := fmt.Sprintf("%d %s, %d already there, %d skipped", summary[string(importer.Add)], verb,
 		summary[string(importer.Present)], len(items)-summary[string(importer.Add)]-summary[string(importer.Present)])
+	if n := summary["skipped-lines"]; n > 0 {
+		line += fmt.Sprintf("; %d lines of the file skipped", n)
+	}
+	fmt.Fprintln(a.out, line+".")
 	for _, n := range notes {
 		fmt.Fprintln(a.out, importer.Printable(n))
 	}

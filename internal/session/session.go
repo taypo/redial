@@ -387,26 +387,8 @@ func (s *Sessions) Inherited(n *Node) []Inherited {
 	for _, d := range n.Block.Directives() {
 		set[strings.ToLower(d.Key)] = true
 	}
-	name := n.Path()
-	var order []*sshconfig.Block
-	used := map[*sshconfig.Block]bool{}
-	for p := parentPath(name); p != ""; p = parentPath(p) {
-		if b := s.FolderSettings(p); b != nil {
-			order = append(order, b)
-			used[b] = true
-		}
-	}
-	for _, b := range s.File.Hosts() {
-		if used[b] || b == n.Block || !b.Matches(name) {
-			continue
-		}
-		if _, single := b.Name(); single {
-			continue // another concrete host, e.g. a duplicate name
-		}
-		order = append(order, b)
-	}
 	var out []Inherited
-	for _, b := range order {
+	for _, b := range s.inheritFrom(n.Path(), n.Block) {
 		for _, d := range b.Directives() {
 			if !commandLine(d.Key) {
 				continue
@@ -416,6 +398,44 @@ func (s *Sessions) Inherited(n *Node) []Inherited {
 		}
 		for _, d := range b.Directives() {
 			set[strings.ToLower(d.Key)] = true
+		}
+	}
+	return out
+}
+
+// inheritFrom lists the blocks a host at name, with block own, takes
+// defaults from: the nearest folder first, then the other matching wildcard
+// blocks in file order.
+func (s *Sessions) inheritFrom(name string, own *sshconfig.Block) []*sshconfig.Block {
+	var order []*sshconfig.Block
+	used := map[*sshconfig.Block]bool{}
+	for p := parentPath(name); p != ""; p = parentPath(p) {
+		if b := s.FolderSettings(p); b != nil {
+			order = append(order, b)
+			used[b] = true
+		}
+	}
+	for _, b := range s.File.Hosts() {
+		if used[b] || b == own || !b.Matches(name) {
+			continue
+		}
+		if _, single := b.Name(); single {
+			continue // another concrete host, e.g. a duplicate name
+		}
+		order = append(order, b)
+	}
+	return order
+}
+
+// InheritedAt returns what a new host at path would take from folder
+// defaults and other wildcard blocks, in the order redial passes it.
+func (s *Sessions) InheritedAt(path string) []sshconfig.DirectiveKV {
+	var out []sshconfig.DirectiveKV
+	for _, b := range s.inheritFrom(path, nil) {
+		for _, d := range b.Directives() {
+			if commandLine(d.Key) {
+				out = append(out, d)
+			}
 		}
 	}
 	return out

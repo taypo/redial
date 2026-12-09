@@ -31,8 +31,13 @@ func (m *Model) startImport() {
 func (m *Model) openImport(knownHosts bool) {
 	user, err := importer.LoadConfig(filepath.Join(m.home, ".ssh", "config"), m.home)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		m.fail("Cannot read ~/.ssh/config: " + err.Error())
+		m.fail("Cannot read ~/.ssh/config: " + importer.Printable(err.Error()))
 		return
+	}
+	if user != nil {
+		// Hosts of the sessions file, when ~/.ssh/config includes it, are
+		// redial's own already.
+		user.SkipFile(m.s.Path)
 	}
 	var cands []importer.Candidate
 	var notes []string
@@ -41,7 +46,7 @@ func (m *Model) openImport(knownHosts bool) {
 		source = "~/.ssh/known_hosts"
 		k, err := importer.LoadKnownHosts(filepath.Join(m.home, ".ssh", "known_hosts"))
 		if err != nil {
-			m.fail("Cannot read " + source + ": " + err.Error())
+			m.fail("Cannot read " + source + ": " + importer.Printable(err.Error()))
 			return
 		}
 		cands = importer.FromKnownHosts(k, user, m.home)
@@ -69,22 +74,25 @@ func (m *Model) openImport(knownHosts bool) {
 	// known_hosts lists every address ever reached, often hundreds: start
 	// with none ticked there, and filter then tick with ctrl+a.
 	d := newImportDialog(m, source, cands, notes, !knownHosts)
+	d.defaults = user.Globals()
+	d.replan(m)
 	m.overlay = d
 }
 
 // importDialog picks the hosts to import and the folder they go to.
 type importDialog struct {
-	source  string
-	cands   []importer.Candidate
-	notes   []string
-	folder  textinput.Model
-	filter  textinput.Model
-	onFold  bool // the folder input has the keys
-	items   []importer.Item
-	ticked  map[string]bool // by candidate name
-	visible []int           // indexes into items
-	cursor  int             // index into visible
-	err     string
+	source   string
+	cands    []importer.Candidate
+	notes    []string
+	folder   textinput.Model
+	filter   textinput.Model
+	onFold   bool // the folder input has the keys
+	items    []importer.Item
+	ticked   map[string]bool // by candidate name
+	defaults []importer.Option
+	visible  []int // indexes into items
+	cursor   int   // index into visible
+	err      string
 }
 
 func newImportDialog(m *Model, source string, cands []importer.Candidate, notes []string, tick bool) *importDialog {
@@ -105,9 +113,11 @@ func newImportDialog(m *Model, source string, cands []importer.Candidate, notes 
 	return d
 }
 
-// replan works out again what each host would do, for the folder typed.
+// replan works out again what each host would do, for the folder typed
+// and the hosts ticked: only those take a name or an address.
 func (d *importDialog) replan(m *Model) {
-	d.items = importer.Plan(m.s, d.cands, importer.Options{Into: d.folder.Value()})
+	d.items = importer.Plan(m.s, d.cands, importer.Options{Into: d.folder.Value(), Defaults: d.defaults,
+		Claim: func(name string) bool { return d.ticked[name] }})
 	d.refilter()
 }
 
@@ -164,6 +174,7 @@ func (d *importDialog) update(m *Model, msg tea.Msg) tea.Cmd {
 				it := d.items[d.visible[d.cursor]]
 				if it.Action == importer.Add {
 					d.ticked[it.Name] = !d.ticked[it.Name]
+					d.replan(m)
 				}
 			}
 			return nil
@@ -181,6 +192,7 @@ func (d *importDialog) update(m *Model, msg tea.Msg) tea.Cmd {
 				d.ticked[it.Name] = !all
 			}
 		}
+		d.replan(m)
 		return nil
 	case "enter":
 		d.confirm(m)
@@ -219,7 +231,7 @@ func (d *importDialog) confirm(m *Model) {
 	into := strings.Trim(strings.TrimSpace(d.folder.Value()), "/")
 	where := "the top level"
 	if into != "" {
-		where = into + "/"
+		where = importer.Printable(into) + "/"
 	}
 	msg := []string{fmt.Sprintf("Import %s from %s into %s?", plural(len(items), "host"), d.source, where)}
 	if left := len(d.items) - len(items); left > 0 {

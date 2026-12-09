@@ -47,6 +47,10 @@ func (r *reader) read(path string, depth int) {
 		return
 	}
 	r.seen[c] = true
+	// Only regular files: an Include naming a FIFO would hang startup.
+	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+		return
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return

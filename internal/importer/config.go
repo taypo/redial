@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -53,6 +54,7 @@ func (e entry) global() bool {
 type Name struct {
 	Name string
 	From string // file:line
+	file string // canonical path of the file it is in
 }
 
 // Config is an ssh_config file and the files it includes, in the order ssh
@@ -66,12 +68,29 @@ type Config struct {
 	// from them are missing.
 	Problems []string
 	home     string
-	userConf bool // ~/.ssh/config: its includes must pass ssh's permission check
+	userConf bool   // ~/.ssh/config: its files must pass ssh's permission check
+	skip     string // canonical path of a file whose names are not offered
 }
 
 // Names returns the concrete host names, first occurrence of each, in file
 // order. A pattern (with * or ?) or a negation is not a name.
-func (c *Config) Names() []Name { return c.names }
+func (c *Config) Names() []Name {
+	if c.skip == "" {
+		return c.names
+	}
+	var out []Name
+	for _, n := range c.names {
+		if n.file != c.skip {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// SkipFile leaves the names of path out of Names, while its settings still
+// count: the redial sessions file, when ~/.ssh/config includes it, holds
+// hosts already imported.
+func (c *Config) SkipFile(path string) { c.skip = canonical(path) }
 
 // HasName reports whether name is a concrete host name in the config.
 func (c *Config) HasName(name string) bool { return c != nil && c.byName[name] }
@@ -88,6 +107,11 @@ func LoadConfig(path, home string) (*Config, error) {
 	}
 	c := &Config{Path: path, byName: map[string]bool{}, home: home,
 		userConf: canonical(path) == canonical(filepath.Join(home, ".ssh", "config"))}
+	if c.userConf {
+		if err := securePermissions(path); err != nil {
+			return nil, err
+		}
+	}
 	r := &reader{c: c, open: map[string]bool{}}
 	r.file(path, data, nil, false, 0)
 	return c, nil
@@ -152,7 +176,7 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 					continue
 				}
 				r.c.byName[p] = true
-				r.c.names = append(r.c.names, Name{Name: p, From: at()})
+				r.c.names = append(r.c.names, Name{Name: p, From: at(), file: canon})
 			}
 		} else if strings.EqualFold(strings.TrimSpace(b.Header.Value), "all") {
 			conds = append(append([][]string{}, outer...), []string{"*"})
@@ -202,8 +226,9 @@ func (r *reader) include(value string, conds [][]string, inMatch bool, depth int
 		}
 		sort.Strings(matches)
 		for _, m := range matches {
-			// glob(3), which ssh uses, does not let * match a leading dot.
-			if strings.HasPrefix(filepath.Base(m), ".") && !strings.HasPrefix(filepath.Base(pattern), ".") {
+			// glob(3), which ssh uses, does not let a wildcard match a
+			// leading dot, in any part of the path.
+			if hiddenMatch(pattern, m) {
 				continue
 			}
 			if fi, err := os.Stat(m); err == nil && fi.IsDir() {
@@ -224,6 +249,22 @@ func (r *reader) include(value string, conds [][]string, inMatch bool, depth int
 			r.file(m, data, conds, inMatch, depth+1)
 		}
 	}
+}
+
+// hiddenMatch reports a match with a part that starts with a dot where the
+// pattern's part does not.
+func hiddenMatch(pattern, match string) bool {
+	pp := strings.Split(filepath.Clean(pattern), "/")
+	mp := strings.Split(filepath.Clean(match), "/")
+	if len(pp) != len(mp) {
+		return false
+	}
+	for i := range mp {
+		if strings.HasPrefix(mp[i], ".") && !strings.HasPrefix(pp[i], ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // readRegular reads a regular file: a FIFO or a device named by an Include
@@ -294,6 +335,9 @@ var slots = map[string]string{
 	"skeyauthentication":              "kbdinteractiveauthentication",
 	"tisauthentication":               "kbdinteractiveauthentication",
 	"dsaauthentication":               "pubkeyauthentication",
+	"identityfile2":                   "identityfile",
+	"userknownhostsfile2":             "userknownhostsfile",
+	"globalknownhostsfile2":           "globalknownhostsfile",
 }
 
 // slot is the setting a keyword sets.
@@ -330,8 +374,8 @@ type resolved struct {
 // skipGlobal, what blocks for every host decide is left to ssh, which reads
 // this file itself; HostName and IgnoreUnknown are carried all the same,
 // and a key that adds up is carried whole, in order, once the name has a
-// value of its own (ssh drops the repeats), except SendEnv, whose order
-// does not matter.
+// value of its own (ssh drops the repeats). SendEnv is carried so that the
+// variables sent stay the same, or reported when no way does.
 func (c *Config) resolve(name string, skipGlobal bool) resolved {
 	var r resolved
 	var hits []entry
@@ -339,17 +383,24 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 	seen := map[string]bool{}
 	hostName := name
 	for _, e := range c.entries {
-		if e.inMatch || !active(e.conds, name) {
+		if e.inMatch {
+			// ssh checks Match host against the HostName known so far.
+			if mayMatch(e.matchHosts, name, hostName) {
+				r.matchSkipped = true
+			}
 			continue
 		}
-		k := strings.ToLower(e.key)
+		if !active(e.conds, name) {
+			continue
+		}
+		k := slot(e.key)
 		if multiValued[k] {
 			own[k] = own[k] || !e.global()
 		} else {
-			if seen[slot(k)] {
+			if seen[k] {
 				continue
 			}
-			seen[slot(k)] = true
+			seen[k] = true
 			if k == "hostname" {
 				hostName = expandHostName(unquote(e.value), name)
 			}
@@ -361,19 +412,22 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 			r.matchSkipped = true
 		}
 	}
+	sendWhole := false
 	if skipGlobal {
-		r.conflict = sendEnvConflict(hits)
+		sendWhole, r.conflict = sendEnvPlan(hits)
 	}
 	for _, e := range hits {
-		k := strings.ToLower(e.key)
+		k := slot(e.key)
 		o := Option{DirectiveKV: sshconfig.DirectiveKV{Key: e.key, Value: e.value}, From: e.from}
 		switch {
 		case !skipGlobal || !e.global() || k == "hostname" || k == "ignoreunknown":
 			r.opts = append(r.opts, o)
+		case k == "sendenv":
+			if sendWhole {
+				r.opts = append(r.opts, o)
+			}
 		case multiValued[k]:
-			// SendEnv names a set of variables, and ssh keeps repeats:
-			// the host's own are enough.
-			if own[k] && k != "sendenv" {
+			if own[k] {
 				r.opts = append(r.opts, o)
 			}
 		default:
@@ -383,27 +437,69 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 	return r
 }
 
-// sendEnvConflict reports a SendEnv -VAR of the host's own while a block
-// for every host sends variables too: ssh reads ~/.ssh/config again after
-// the -o options and would send them after all.
-func sendEnvConflict(hits []entry) string {
-	global, remove := false, false
+// sendEnvPlan works out how to pass SendEnv on with -o, after which ssh
+// reads the file again and applies its blocks for every host: with the
+// host's own values, or with every value, whichever sends the same
+// variables as before; when neither does, it says why.
+func sendEnvPlan(hits []entry) (whole bool, conflict string) {
+	var all, own, global []string
 	for _, e := range hits {
-		if !strings.EqualFold(e.key, "SendEnv") {
+		if slot(e.key) != "sendenv" {
 			continue
 		}
+		vals := strings.Fields(unquote(e.value))
+		all = append(all, vals...)
 		if e.global() {
-			global = true
+			global = append(global, vals...)
+		} else {
+			own = append(own, vals...)
+		}
+	}
+	if len(own) == 0 {
+		return false, ""
+	}
+	want := sendEnv(all)
+	if sameSet(sendEnv(append(append([]string{}, own...), global...)), want) {
+		return false, ""
+	}
+	if sameSet(sendEnv(append(append([]string{}, all...), global...)), want) {
+		return true, ""
+	}
+	return false, "its SendEnv and the one for every host cannot be passed on in an order that sends the same variables"
+}
+
+// sendEnv applies SendEnv values in order, as ssh does: a value adds a
+// pattern, -pattern removes the patterns it matches.
+func sendEnv(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		if rm, ok := strings.CutPrefix(v, "-"); ok {
+			kept := out[:0]
+			for _, x := range out {
+				if !sshconfig.MatchList([]string{rm}, x) {
+					kept = append(kept, x)
+				}
+			}
+			out = kept
 			continue
 		}
-		for _, v := range strings.Fields(unquote(e.value)) {
-			remove = remove || strings.HasPrefix(v, "-")
+		out = append(out, v)
+	}
+	return out
+}
+
+func sameSet(a, b []string) bool {
+	for _, x := range a {
+		if !slices.Contains(b, x) {
+			return false
 		}
 	}
-	if global && remove {
-		return "SendEnv removes a variable that Host * sends; redial cannot pass that on"
+	for _, x := range b {
+		if !slices.Contains(a, x) {
+			return false
+		}
 	}
-	return ""
+	return true
 }
 
 // mayMatch reports whether a Match block with these host criteria could

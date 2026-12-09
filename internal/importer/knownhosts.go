@@ -2,8 +2,7 @@ package importer
 
 import (
 	"fmt"
-	"net"
-	"os"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,7 +36,7 @@ const (
 // LoadKnownHosts reads a known_hosts file (format: sshd(8), "SSH_KNOWN_HOSTS
 // FILE FORMAT").
 func LoadKnownHosts(path string) (*KnownHosts, error) {
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path)
 	if err != nil {
 		return nil, err
 	}
@@ -126,8 +125,7 @@ func validHost(h string) bool {
 	// A colon belongs to an IPv6 address (with its zone, as in fe80::1%en0);
 	// host:port is not how known_hosts writes a port.
 	if strings.Contains(h, ":") {
-		addr, _, _ := strings.Cut(h, "%")
-		if ip := net.ParseIP(addr); ip == nil || ip.To4() != nil {
+		if a, err := netip.ParseAddr(h); err != nil || !a.Is6() {
 			return false
 		}
 	}
