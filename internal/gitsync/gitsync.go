@@ -497,6 +497,12 @@ func Init(url, dir, sessionsPath string, lock func() (func(), error), commit fun
 		return fail(err)
 	}
 
+	// An unreadable sessions file stops init before anything happens, even
+	// the sync of a clone that is already there; it is checked again below.
+	if _, err := readLocal(sessionsPath, r.File()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail(err)
+	}
+
 	// The same lock order as Sync: the clone's lock, then the sessions lock.
 	unlockRepo, err := r.lockRepo()
 	if err != nil {

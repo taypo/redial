@@ -63,38 +63,63 @@ mkdir -p "$tmp/space"
 # shellcheck disable=SC2016
 printf '#!/bin/sh\n'"'''"'exec'"'"' "%s" "$0" "$@"\n'"' '''"'\nimport sys\nfrom redial.__main__ import main\n' "$tmp/my venv/python3" >"$tmp/space/redial"
 chmod +x "$tmp/space/redial"
+# pip's /bin/sh launcher for a Python path too long for #!: removed.
+fake_python "$tmp/longpy" 0.9 ../longdir/redial
+mkdir -p "$tmp/longdir"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n'"'''"'exec'"'"' %s "$0" "$@"\n'"' '''"'\nimport sys\nfrom redial.__main__ import main\n' "$tmp/longpy/python3" >"$tmp/longdir/redial"
+chmod +x "$tmp/longdir/redial"
 
 # The install sees only the fake pip directory and a directory of links to
 # the tools it needs, never the caller's PATH, the system bin directories or
 # HOME: install.sh removes every pip redial it finds on PATH, and a machine
 # running this test may have a real one, even in /usr/bin.
 mkdir -p "$tmp/tools"
-for t in sh curl tar gzip uname mktemp rm awk sha256sum shasum perl head grep mkdir install chmod cp mv cat sed tr basename dirname env; do
+for t in sh curl tar gzip uname mktemp rm awk sha256sum shasum perl head grep mkdir install chmod cp mv cat sed tr basename dirname env find touch; do
 	p=$(command -v "$t" 2>/dev/null) || continue
 	case $p in /*) ln -s "$p" "$tmp/tools/$t" ;; esac
 done
-sandbox_path="$tmp/pip:$tmp/stale:$tmp/space:$tmp/tools"
+sandbox_path="$tmp/pip:$tmp/stale:$tmp/space:$tmp/longdir:$tmp/tools"
 # Run it under dash when there is one: it is Ubuntu's sh and the strictest
 # about set -u, so an unset variable fails here and not on a user's machine.
 runner=$(command -v dash 2>/dev/null || command -v sh)
+
+# A destination that cannot be written fails before anything is removed.
+touch "$tmp/afile"
+if env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/afile/bin" \
+	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" 2>/dev/null; then
+	echo "FAIL: installed into a path under a file"
+	exit 1
+fi
+for d in py "my venv" longpy; do
+	[ ! -e "$tmp/$d/called" ] || { echo "FAIL: removed redial 0.x before the install could work"; exit 1; }
+done
+
 env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/bin" \
 	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh"
 
 "$tmp/bin/redial" --version | grep -q '^redial ' || { echo "FAIL: installed binary does not run"; exit 1; }
 grep -q -- '-m pip uninstall -y redial' "$tmp/py/called" || { echo "FAIL: pip 0.9 not removed"; exit 1; }
 grep -q -- '-m pip uninstall -y redial' "$tmp/my venv/called" || { echo "FAIL: pip 0.9 behind a /bin/sh launcher not removed"; exit 1; }
+grep -q -- '-m pip uninstall -y redial' "$tmp/longpy/called" || { echo "FAIL: pip 0.9 behind a long-path launcher not removed"; exit 1; }
 [ ! -e "$tmp/newpy/called" ] || { echo "FAIL: uninstalled through a stale 0.x launcher where pip has 1.0"; exit 1; }
+[ -z "$(find "$tmp/bin" -name '.redial.new.*')" ] || { echo "FAIL: staged binary left behind"; exit 1; }
 
-# A pip-installed redial 1.x at the destination is left to pip.
-fake_python "$tmp/py1" 1.0.0 ../bin3/redial
-mkdir -p "$tmp/bin3"
-echo pip-owned >"$tmp/bin3/redial"
-if env -i PATH="$tmp/py1:$tmp/tools" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/bin3" \
-	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" 2>/dev/null; then
-	echo "FAIL: replaced a pip-installed redial 1.x"
-	exit 1
-fi
-[ "$(cat "$tmp/bin3/redial")" = pip-owned ] || { echo "FAIL: pip-installed redial 1.x was overwritten"; exit 1; }
+# A redial that pip (any Python: its record sits under ../lib) or a tool
+# like pipx (a link) put at the destination is left to them.
+mkdir -p "$tmp/prefix/bin" "$tmp/prefix/lib/python3.13/site-packages/redial-1.0.0.dist-info" "$tmp/linkbin"
+echo pip-owned >"$tmp/prefix/bin/redial"
+echo '../../../bin/redial,sha256=x,10' >"$tmp/prefix/lib/python3.13/site-packages/redial-1.0.0.dist-info/RECORD"
+ln -s "$tmp/prefix/bin/redial" "$tmp/linkbin/redial"
+for d in "$tmp/prefix/bin" "$tmp/linkbin"; do
+	if env -i PATH="$tmp/tools" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$d" \
+		REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" 2>/dev/null; then
+		echo "FAIL: replaced the redial another tool installed in $d"
+		exit 1
+	fi
+done
+{ [ "$(cat "$tmp/prefix/bin/redial")" = pip-owned ] && [ -L "$tmp/linkbin/redial" ]; } ||
+	{ echo "FAIL: a redial from pip or pipx was overwritten"; exit 1; }
 
 # A bad checksum must stop the install.
 echo "0000  redial_0.0.0-test_${os}_${arch}.tar.gz" > "$tmp/www/$tag/checksums.txt"

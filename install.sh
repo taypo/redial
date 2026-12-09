@@ -61,9 +61,36 @@ fi
 [ "$got" = "$want" ] || die "checksum mismatch for $archive"
 
 tar -xzf "$tmp/$archive" -C "$tmp" redial
-# Nothing is removed or replaced before the new binary is known to run here
-# (macOS needs 13 or later).
-"$tmp/redial" version >/dev/null 2>&1 || die "the $os/$arch build of $tag does not run on this system"
+
+# Stage the new binary next to where it goes and run it there: nothing is
+# removed or replaced before it is known to run (macOS needs 13 or later,
+# and a noexec /tmp cannot stop it), and the final step is a rename.
+mkdir -p "$dir" || die "cannot create $dir"
+staged="$dir/.redial.new.$$"
+trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT INT TERM
+{ cp "$tmp/redial" "$staged" && chmod 0755 "$staged"; } || die "cannot write to $dir"
+"$staged" version >/dev/null 2>&1 || die "the $os/$arch build of $tag does not run on this system"
+
+# pip_managed FILE: whether a pip install of redial (any Python, a venv or
+# --user) lists FILE: pip keeps its record under ../lib next to the bin
+# directory. Nothing is run to find out.
+pip_managed() {
+	for rec in "$(dirname "$1")"/../lib/python*/site-packages/redial-*.dist-info/RECORD \
+		"$(dirname "$1")"/../lib/python/site-packages/redial-*.dist-info/RECORD; do
+		[ -f "$rec" ] && grep -q '/bin/redial,' "$rec" && return 0
+	done
+	return 1
+}
+# A redial another tool put at the destination stays that tool's.
+if [ -L "$dir/redial" ]; then
+	die "$dir/redial is a link (from pipx, uv or another tool); upgrade it with that tool, or set REDIAL_INSTALL_DIR"
+elif [ -e "$dir/redial" ] && pip_managed "$dir/redial"; then
+	if ! grep -q 'from redial' "$dir/redial" 2>/dev/null; then
+		die "$dir/redial is redial from pip; upgrade it with: pip install -U redial (or set REDIAL_INSTALL_DIR)"
+	elif [ "${REDIAL_KEEP_PIP:-}" = 1 ]; then
+		die "$dir/redial is redial 0.x from pip, kept by REDIAL_KEEP_PIP=1; set REDIAL_INSTALL_DIR to install elsewhere"
+	fi
+fi
 
 # pip_redial PYTHON...: the redial version that Python's pip has installed
 # ("" for none), with the files of that install in $tmp/pipfiles.
@@ -83,17 +110,6 @@ pip_owns() {
 	return 1
 }
 
-# A pip-installed redial 1.x at the destination is pip's to upgrade.
-if [ -e "$dir/redial" ] && command -v python3 >/dev/null 2>&1; then
-	v=$(pip_redial python3)
-	case "$v" in
-		'' | 0.*) ;;
-		*) if pip_owns "$dir/redial"; then
-			die "$dir/redial is redial $v from pip; upgrade it with: python3 -m pip install -U redial (or set REDIAL_INSTALL_DIR)"
-		fi ;;
-	esac
-fi
-
 # Remove redial 0.x, the Python version, before installing: pip may have put
 # its script at the very path the new binary goes to, and uninstalling it
 # afterwards would delete the new binary. Only a script that pip lists as a
@@ -102,17 +118,19 @@ fi
 if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 	oldifs=$IFS
 	IFS=:
-	for d in $PATH; do
+	for d in $PATH:$dir; do
 		IFS=$oldifs
 		f="$d/redial"
-		[ -f "$f" ] || continue
+		[ -f "$f" ] && [ -x "$f" ] || continue
 		grep -q 'from redial' "$f" 2>/dev/null || continue
 		first=$(head -n 1 "$f" 2>/dev/null || true)
 		case "$first" in
 			'#!/bin/sh')
-				# pip's launcher for a Python path with a space in it.
-				py=$(sed -n "2s/^'''exec' \"\(.*\)\" \"\$0\" \"\$@\"\$/\1/p" "$f")
-				[ -n "$py" ] || continue
+				# pip's launcher when the Python path has a space (quoted)
+				# or is too long for #! (bare).
+				py=$(sed -n -e "2s/^'''exec' \"\(.*\)\" \"\$0\" \"\$@\"\$/\1/p" \
+					-e "2s/^'''exec' \([^ \"]*\) \"\$0\" \"\$@\"\$/\1/p" "$f")
+				case "${py##*/}" in python*) ;; *) continue ;; esac
 				set -- "$py"
 				;;
 			'#!'*python*)
@@ -135,11 +153,7 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 	IFS=$oldifs
 fi
 
-mkdir -p "$dir"
-install -m 0755 "$tmp/redial" "$dir/redial" 2>/dev/null || {
-	cp "$tmp/redial" "$dir/redial"
-	chmod 0755 "$dir/redial"
-}
+mv -f "$staged" "$dir/redial" || die "cannot install to $dir/redial"
 v=$("$dir/redial" version 2>&1) || die "$dir/redial does not run: $v"
 say "installed $v to $dir/redial"
 

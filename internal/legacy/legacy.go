@@ -22,9 +22,10 @@ type Install struct {
 }
 
 // Find looks through the directories of pathEnv (a PATH value) for redial
-// scripts written by pip for redial 0.x. self, the running executable, is
-// skipped, and so is a script pip does not list as a file of an installed
-// 0.x: removing that package could remove redial 1.0 from PyPI instead.
+// scripts written by pip for redial 0.x: executable files whose text is a
+// pip launcher for redial with a Python interpreter. self, the running
+// executable, is skipped. Nothing is run here; Uninstall asks pip, after
+// the user agreed, whether the script really is a file of an installed 0.x.
 func Find(pathEnv, self string) []Install {
 	selfInfo, _ := os.Stat(self)
 	seen := map[string]bool{}
@@ -40,13 +41,11 @@ func Find(pathEnv, self string) []Install {
 		}
 		seen[real] = true
 		info, err := os.Stat(real)
-		if err != nil || info.IsDir() || (selfInfo != nil && os.SameFile(info, selfInfo)) {
+		if err != nil || info.IsDir() || info.Mode().Perm()&0o111 == 0 || (selfInfo != nil && os.SameFile(info, selfInfo)) {
 			continue
 		}
 		if py := pythonOf(real); py != nil {
-			if in := (Install{Script: p, Python: py}); in.owned() == nil {
-				out = append(out, in)
-			}
+			out = append(out, Install{Script: p, Python: py})
 		}
 	}
 	return out
@@ -67,11 +66,20 @@ func pythonOf(path string) []string {
 		return nil
 	}
 	if bytes.HasPrefix(head, []byte("#!/bin/sh\n")) {
-		// pip's launcher when the Python path has a space in it.
-		if m := trampoline.FindSubmatch(head); m != nil {
-			return []string{string(m[1])}
+		// pip's launcher when the Python path has a space in it (quoted) or
+		// is too long for a #! line (bare).
+		m := trampoline.FindSubmatch(head)
+		if m == nil {
+			return nil
 		}
-		return nil
+		py := string(m[1])
+		if py == "" {
+			py = string(m[2])
+		}
+		if !strings.HasPrefix(filepath.Base(py), "python") {
+			return nil
+		}
+		return []string{py}
 	}
 	line, _, _ := bytes.Cut(head[2:], []byte("\n"))
 	fields := strings.Fields(string(line))
@@ -81,19 +89,27 @@ func pythonOf(path string) []string {
 	return fields
 }
 
-var trampoline = regexp.MustCompile(`(?m)^'''exec' "([^"]+)" "\$0" "\$@"$`)
+var trampoline = regexp.MustCompile(`(?m)^'''exec' (?:"([^"]+)"|(\S+)) "\$0" "\$@"$`)
 
-// owned asks the script's Python whether pip has redial 0.x installed with
-// this script as one of its files.
+// ErrNotOwned means the script is not, or no longer, a file of a
+// pip-installed redial 0.x, so Uninstall left everything as it was.
+var ErrNotOwned = errors.New("not redial 0.x from pip")
+
+// owned checks that the script is still a launcher for the same Python and
+// asks that Python whether pip has redial 0.x installed with the script as
+// one of its files.
 func (i Install) owned() error {
+	if py := pythonOf(i.Script); strings.Join(py, " ") != strings.Join(i.Python, " ") {
+		return fmt.Errorf("%w: %s changed", ErrNotOwned, i.Script)
+	}
 	args := append(append([]string{}, i.Python[1:]...), "-m", "pip", "show", "-f", "redial")
 	out, err := exec.Command(i.Python[0], args...).Output()
 	if err != nil {
-		return fmt.Errorf("pip show redial: %w", err)
+		return fmt.Errorf("%w: pip show redial: %v", ErrNotOwned, err)
 	}
 	version, location, files := parseShow(out)
 	if !strings.HasPrefix(version, "0.") {
-		return fmt.Errorf("pip has redial %q, not 0.x", version)
+		return fmt.Errorf("%w: pip has redial %q, not 0.x", ErrNotOwned, version)
 	}
 	script, err := os.Stat(i.Script)
 	if err != nil {
@@ -104,7 +120,7 @@ func (i Install) owned() error {
 			return nil
 		}
 	}
-	return errors.New(i.Script + " is not a file of the pip-installed redial")
+	return fmt.Errorf("%w: pip does not list %s as its file", ErrNotOwned, i.Script)
 }
 
 // parseShow reads the output of pip show -f.

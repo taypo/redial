@@ -410,8 +410,15 @@ func (m *Model) askLegacy(installs []legacy.Install) {
 	m.overlay = &confirmDialog{title: "redial 0.x found", message: msg,
 		onYes: func(m *Model) error {
 			done(m)
+			removed, skipped := 0, ""
 			for _, in := range installs {
-				if out, err := in.Uninstall(); err != nil {
+				out, err := in.Uninstall()
+				switch {
+				case errors.Is(err, legacy.ErrNotOwned):
+					// pip says it is not 0.x (any more): nothing to remove,
+					// and no pip command to suggest.
+					skipped = fmt.Sprintf("Left %s alone: %v", tildePath(in.Script), err)
+				case err != nil:
 					last := strings.TrimSpace(string(out))
 					if i := strings.LastIndex(last, "\n"); i >= 0 {
 						last = last[i+1:]
@@ -421,9 +428,16 @@ func (m *Model) askLegacy(installs []legacy.Install) {
 					}
 					m.fail(fmt.Sprintf("Could not remove %s (%s). Run: %s", tildePath(in.Script), last, in.Command()))
 					return nil
+				default:
+					removed++
 				}
 			}
-			m.status, m.statusErr = "Removed the old Python redial", false
+			switch {
+			case removed > 0:
+				m.status, m.statusErr = "Removed the old Python redial", false
+			case skipped != "":
+				m.status, m.statusErr = skipped, false
+			}
 			return nil
 		},
 		onNo: func(m *Model) {

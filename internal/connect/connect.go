@@ -405,5 +405,5 @@ func (t Target) Portable() Command {
 // multiValuedKeys add up instead of the first value winning.
 var multiValuedKeys = map[string]bool{
 	"localforward": true, "remoteforward": true, "dynamicforward": true,
-	"identityfile": true, "certificatefile": true, "sendenv": true, "setenv": true,
+	"identityfile": true, "certificatefile": true, "sendenv": true,
 }

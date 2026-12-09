@@ -147,9 +147,9 @@ redial keeps the file as you wrote it: a change touches only the block it
 is about, so comments, order and indentation elsewhere survive and editing
 by hand is fine. When a host sets an option itself, that wins; otherwise the
 nearest folder's default applies. Options that ssh adds up instead of taking
-the first value (`IdentityFile`, `LocalForward`, `RemoteForward`,
-`DynamicForward`, `SendEnv`, `SetEnv`, `CertificateFile`) collect from the host
-and every folder above it. Options above the first `Host` line and
+the first value (`IdentityFile`, `CertificateFile`, `LocalForward`,
+`RemoteForward`, `DynamicForward`, `SendEnv`) collect from the host and every
+folder above it. Options above the first `Host` line and
 `Match` blocks are kept but not applied.
 
 redial connects with your system `ssh`, passing the host's options with `-o`,
@@ -215,9 +215,13 @@ docker build -t redial .
 docker run -it --rm -v ~/.config/redial:/root/.config/redial -v ~/.ssh:/root/.ssh:ro redial
 ```
 
-After `redial sync init`, the sessions file is a link into the sync clone
-(`~/.local/share/redial/sync`); mount that directory at the same path in
-the container too, or the list comes up empty.
+After `redial sync init`, the sessions file is a link into the sync clone.
+Mount the clone at the same path and point redial at it:
+
+```sh
+docker run -it --rm -v ~/.config/redial:/root/.config/redial -v ~/.ssh:/root/.ssh:ro \
+  -v ~/.local/share/redial:$HOME/.local/share/redial -e XDG_DATA_HOME=$HOME/.local/share redial
+```
 
 ## Platforms
 

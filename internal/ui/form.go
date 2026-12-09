@@ -59,9 +59,12 @@ type hostForm struct {
 	fields  []formField
 	inputs  []textinput.Model
 	toggles []string // value of each toggle field: "", "yes" or "no"
-	other   textarea.Model
-	focus   int // a field index, focusOther or focusAdvanced
-	err     string
+	// toggleOrig is the text a toggle was filled with ("NO"), written back
+	// while the toggle keeps that value.
+	toggleOrig map[int]string
+	other      textarea.Model
+	focus      int // a field index, focusOther or focusAdvanced
+	err        string
 	// advanced shows the fields past Name, HostName, User and Port.
 	advanced bool
 	// original holds the values a multi field was filled with, so a field
@@ -86,6 +89,7 @@ func newForm(mode formMode, editing *session.Node) *hostForm {
 		f.fields = append(f.fields, ff)
 	}
 	f.toggles = make([]string, len(f.fields))
+	f.toggleOrig = map[int]string{}
 	f.original, f.filled = map[int][]string{}, map[int]string{}
 	f.otherOrig = map[string][]sshconfig.DirectiveKV{}
 	for _, ff := range f.fields {
@@ -263,6 +267,7 @@ func (f *hostForm) fill(dirs []sshconfig.DirectiveKV) {
 			f.filled[i] = f.inputs[i].Value()
 		case i >= 0 && f.fields[i].toggle && !used[i] && (strings.EqualFold(d.Value, "yes") || strings.EqualFold(d.Value, "no")):
 			f.toggles[i] = strings.ToLower(d.Value)
+			f.toggleOrig[i] = d.Value
 			used[i] = true
 		case i >= 0 && !f.fields[i].toggle && !used[i]:
 			f.inputs[i].SetValue(d.Value)
@@ -341,8 +346,11 @@ func (f *hostForm) directives() ([]sshconfig.DirectiveKV, error) {
 			continue
 		}
 		if ff.toggle {
-			if f.toggles[i] != "" {
-				out = append(out, sshconfig.DirectiveKV{Key: ff.key, Value: f.toggles[i]})
+			if v := f.toggles[i]; v != "" {
+				if strings.EqualFold(f.toggleOrig[i], v) {
+					v = f.toggleOrig[i]
+				}
+				out = append(out, sshconfig.DirectiveKV{Key: ff.key, Value: v})
 			}
 			continue
 		}

@@ -15,8 +15,9 @@ metadata:
 # redial
 
 redial is a terminal SSH connection manager. Hosts live in
-`$XDG_CONFIG_HOME/redial/sessions` (`~/.config/redial/sessions` when
-`XDG_CONFIG_HOME` is unset), an ssh_config file where a folder is part of the
+`~/.config/redial/sessions` (`$XDG_CONFIG_HOME/redial/sessions` when that
+variable is set to an absolute path; the same goes for `config.toml` below),
+an ssh_config file where a folder is part of the
 name: `Host work/azure/web-1` is host `web-1` in folder `work/azure`. Hosts in
 `~/.ssh/config` are shown too, read-only.
 

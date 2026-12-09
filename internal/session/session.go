@@ -308,7 +308,7 @@ type Inherited struct {
 // multiValued keys add up across blocks instead of the first value winning.
 var multiValued = map[string]bool{
 	"localforward": true, "remoteforward": true, "dynamicforward": true,
-	"identityfile": true, "certificatefile": true, "sendenv": true, "setenv": true,
+	"identityfile": true, "certificatefile": true, "sendenv": true,
 }
 
 // Options returns what ssh gets for a host: its own directives, then those
@@ -609,7 +609,11 @@ func (s *Sessions) EditHost(n *Node, path string, dirs []sshconfig.DirectiveKV) 
 		if err := s.checkFree(path); err != nil {
 			return nil, err
 		}
-		n.Block.Rename(path)
+		// Hidden duplicates of the name go along, or they would come back
+		// under the old name.
+		for _, b := range s.blocksOf(n) {
+			b.Rename(path)
+		}
 	}
 	n.Block.SetDirectives(dirs)
 	s.rebuild()

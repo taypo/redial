@@ -626,3 +626,33 @@ func TestVerifyRelativeLinkAndInsteadOf(t *testing.T) {
 		t.Errorf("insteadOf shorthand refused: %v", err)
 	}
 }
+
+func TestInitUnreadableSessionsLeavesReusedCloneAlone(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	remote := sandbox(t)
+	a := newMachine(t, hostA)
+	if _, err := Init(remote, a.clone, a.sessions, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// b has a clone already, with a commit not pushed yet.
+	b := newMachine(t, "")
+	if out, err := exec.Command("git", "clone", "--quiet", remote, b.clone).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	os.WriteFile(filepath.Join(b.clone, FileName), []byte(hostA+"\nHost local\n    HostName 7\n"), 0o600)
+	if out, err := exec.Command("git", "-C", b.clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "local").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	os.MkdirAll(filepath.Dir(b.sessions), 0o700)
+	os.WriteFile(b.sessions, []byte("Host mine\n"), 0)
+	defer os.Chmod(b.sessions, 0o600)
+	if _, err := Init(remote, b.clone, b.sessions, nil, nil); err == nil {
+		t.Fatal("init went on with an unreadable sessions file")
+	}
+	out, _ := exec.Command("git", "-C", b.clone, "status", "-sb").Output()
+	if !strings.Contains(string(out), "ahead 1") {
+		t.Fatalf("the reused clone was synced: %s", out)
+	}
+}

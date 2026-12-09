@@ -866,3 +866,18 @@ func TestFormKeepsOrderOfRepeatedOption(t *testing.T) {
 		t.Fatalf("ForwardX11 values %q: the first must stay first", x11)
 	}
 }
+
+func TestFormKeepsToggleText(t *testing.T) {
+	m := modelWith(t, "Host h\n\tHostName 192.0.2.1\n\tForwardX11 NO\n", state.State{Selected: "h"})
+	f := newHostForm(m.s.Find("h"), "")
+	f.inputs[f.index("HostName")].SetValue("192.0.2.2")
+	dirs, err := f.directives()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dirs {
+		if d.Key == "ForwardX11" && d.Value != "NO" {
+			t.Fatalf("untouched toggle written as %q", d.Value)
+		}
+	}
+}

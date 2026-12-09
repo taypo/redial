@@ -29,9 +29,9 @@ Host work/*
 ```
 
 A host under `work/` (at any depth) gets these options unless it sets them
-itself. Options ssh adds up instead (`IdentityFile`, `LocalForward`,
-`RemoteForward`, `DynamicForward`, `SendEnv`, `SetEnv`, `CertificateFile`)
-collect from the host and every matching folder. When several folder blocks match, the nearest folder wins
+itself. Options ssh adds up instead (`IdentityFile`, `CertificateFile`,
+`LocalForward`, `RemoteForward`, `DynamicForward`, `SendEnv`) collect from the
+host and every matching folder. When several folder blocks match, the nearest folder wins
 (`work/azure/*` before `work/*`), then other wildcard blocks in file order.
 `Include` and `Match` are never applied, nor options above the first `Host`
 line. Note that ssh itself, reading this file through `Include`, takes the

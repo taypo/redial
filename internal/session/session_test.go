@@ -606,3 +606,14 @@ func TestDuplicateNamesGoWithTheirHost(t *testing.T) {
 		t.Fatalf("left:\n%s", got)
 	}
 }
+
+func TestRenameHostTakesDuplicates(t *testing.T) {
+	s := load(t, "Host work/api\n\tHostName 192.0.2.1\n\nHost work/api\n\tHostName 192.0.2.9\n")
+	n := s.Find("work/api")
+	if _, err := s.EditHost(n, "work/api-v2", n.Block.Directives()); err != nil {
+		t.Fatal(err)
+	}
+	if s.Find("work/api") != nil {
+		t.Fatalf("the old name came back:\n%s", saved(t, s))
+	}
+}
