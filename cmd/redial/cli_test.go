@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -294,5 +295,26 @@ func TestAddPortQuotedAndRmRFolderOnly(t *testing.T) {
 	}
 	if a.s.FindHost("q1") == nil {
 		t.Error("host gone")
+	}
+}
+
+func TestBuildVersion(t *testing.T) {
+	info := func(v string) func() (*debug.BuildInfo, bool) {
+		return func() (*debug.BuildInfo, bool) { return &debug.BuildInfo{Main: debug.Module{Version: v}}, true }
+	}
+	none := func() (*debug.BuildInfo, bool) { return nil, false }
+	for _, c := range []struct {
+		v    string
+		info func() (*debug.BuildInfo, bool)
+		want string
+	}{
+		{"1.0.0", info("v9.9.9"), "1.0.0"}, // set by goreleaser
+		{"dev", info("v1.0.1"), "1.0.1"},   // go install ...@v1.0.1
+		{"dev", info("(devel)"), "dev"},    // go build in a checkout without VCS info
+		{"dev", none, "dev"},
+	} {
+		if got := buildVersion(c.v, c.info); got != c.want {
+			t.Errorf("buildVersion(%q) = %q, want %q", c.v, got, c.want)
+		}
 	}
 }
