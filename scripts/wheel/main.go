@@ -11,11 +11,13 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -248,13 +250,34 @@ func writeWheel(out, version string, plat []string, bin []byte, mtime time.Time,
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)
 	for _, e := range entries {
-		h := &zip.FileHeader{Name: e.path, Method: zip.Deflate, Modified: mtime.UTC()}
-		h.SetMode(e.mode)
-		w, err := z.CreateHeader(h)
+		// Compressed here and written raw, with the CRC and sizes in the
+		// local header: a streamed entry gets a data descriptor, and PyPI
+		// refuses wheels with one.
+		var comp bytes.Buffer
+		fw, err := flate.NewWriter(&comp, flate.BestCompression)
 		if err != nil {
 			return "", err
 		}
-		if _, err := w.Write(e.data); err != nil {
+		if _, err := fw.Write(e.data); err != nil {
+			return "", err
+		}
+		if err := fw.Close(); err != nil {
+			return "", err
+		}
+		h := &zip.FileHeader{
+			Name:               e.path,
+			Method:             zip.Deflate,
+			Modified:           mtime.UTC(),
+			CRC32:              crc32.ChecksumIEEE(e.data),
+			CompressedSize64:   uint64(comp.Len()),
+			UncompressedSize64: uint64(len(e.data)),
+		}
+		h.SetMode(e.mode)
+		w, err := z.CreateRaw(h)
+		if err != nil {
+			return "", err
+		}
+		if _, err := w.Write(comp.Bytes()); err != nil {
 			return "", err
 		}
 	}
