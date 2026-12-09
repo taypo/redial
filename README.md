@@ -88,6 +88,7 @@ Run `redial`. The keys are shown at the bottom; `?` lists them all.
 | `/` | Search |
 | `a` `F7` | Add a host |
 | `D` | Duplicate a host (same settings, next number: `api-1` → `api-2`) |
+| `i` | Import hosts from `~/.ssh/config` or `~/.ssh/known_hosts` |
 | `e` `F9` | Edit a host, or a folder's defaults |
 | `E` | Edit the host's block in `$EDITOR` |
 | `r` | Rename |
@@ -119,6 +120,29 @@ redial add work/web-3 --hostname 10.0.0.3 --user deploy -o ProxyJump=bastion
 redial rm work/web-3
 redial rm -r work/old # a folder and all its hosts
 ```
+
+### Import hosts
+
+```sh
+redial import ssh-config                   # preview what ~/.ssh/config gives
+redial import ssh-config --apply           # add them under imported/
+redial import known-hosts --into lab --apply
+redial import ssh-config team.conf --host 'web*' --apply
+```
+
+An import shows what it would do and writes nothing until `--apply`. Each
+name gets the settings ssh would use for it, including those of wildcard
+blocks such as `Host *.corp`, so it connects the same way from its new
+folder; `Host *` stays in `~/.ssh/config`, which ssh still reads. A
+known_hosts name is resolved against `~/.ssh/config` the same way
+(`--no-ssh-config` takes addresses only); hashed names and patterns are
+skipped and counted. A host is skipped, never overwritten, when its name is
+taken (`--rename` picks `name-2`) or a redial host already reaches its
+address (`--include-duplicates`). Hosts from another file that run a command
+(`ProxyCommand`, `LocalCommand`...) need `--allow-commands`. Running the same
+import again adds nothing. `--json` prints the plan; the exit status is 2
+when a host was skipped for a reason other than being there already.
+`i` in the TUI does the same with a list to tick.
 
 Tab completion of host names:
 

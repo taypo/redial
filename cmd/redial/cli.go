@@ -29,6 +29,8 @@ Usage:
   redial list [--json | --names]
   redial add <name> --hostname H [--user U] [--port P] [-o Key=Value]...
   redial rm [-r] <name>     remove a host, or a folder and its hosts with -r
+  redial import ssh-config|known-hosts [FILE] [--into F] [--apply]
+                            preview, then import hosts (redial import --help)
   redial sync               pull and push the sessions file now
   redial sync init <url>    keep the sessions file in a (private) git repository
   redial agent install      teach coding agents (Claude Code, Codex, Cursor...) to use redial
@@ -45,6 +47,7 @@ type app struct {
 	sync      *gitsync.Repo // nil when sync is not set up
 	// legacyState is redial 0.x's state file, migrated on first use.
 	legacyState string
+	home        string // for the default import files
 	out, err    io.Writer
 }
 

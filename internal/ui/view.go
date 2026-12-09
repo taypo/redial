@@ -351,6 +351,7 @@ func (m *Model) helpLines(h int) []string {
 		{"/", "search name, folder, user and HostName"},
 		{"a  F7", "add host"},
 		{"D", "duplicate host (next number, same settings)"},
+		{"i", "import hosts from ~/.ssh/config or known_hosts"},
 		{"e  F9", "edit host, or folder defaults"},
 		{"E", "edit the host block in $EDITOR"},
 		{"n  F6", "new folder"},

@@ -79,7 +79,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return nil
 		}
 	}
-	a := &app{statePath: paths.State(), legacyState: paths.LegacyState(), out: stdout, err: stderr}
+	a := &app{statePath: paths.State(), legacyState: paths.LegacyState(), home: paths.Home(), out: stdout, err: stderr}
 	if len(args) > 0 && args[0] == "sync" {
 		return syncCmd(args[1:], a)
 	}
@@ -87,7 +87,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return agentCmd(args[1:], a)
 	}
 	cfg, cfgErr := config.Load(paths.Config())
-	if len(args) > 0 && (args[0] == "add" || args[0] == "rm") && cfgErr == nil {
+	// A command that writes pulls first; an import preview writes nothing
+	// and does not sync.
+	writes := len(args) > 0 && (args[0] == "add" || args[0] == "rm" || args[0] == "import" && hasArg(args[1:], "--apply"))
+	if writes && cfgErr == nil {
 		r, err := openSync(cfg)
 		if err != nil {
 			fmt.Fprintln(stderr, "redial:", err)
@@ -111,6 +114,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return a.add(args[1:])
 		case "rm":
 			return a.rm(args[1:])
+		case "import":
+			return a.importCmd(args[1:])
 		case "completion":
 			return a.completion(args[1:])
 		case "__complete":
@@ -167,4 +172,16 @@ func (a *app) tui(query string, cfg config.Config) error {
 		fmt.Fprintln(a.err, "redial: sync did not finish; it will push next time")
 	}
 	return err
+}
+
+func hasArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == want {
+			return true
+		}
+	}
+	return false
 }

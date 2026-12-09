@@ -44,7 +44,8 @@ func newModel(t *testing.T, st state.State) (*Model, string) {
 		t.Fatal(err)
 	}
 	statePath := filepath.Join(dir, "state.json")
-	m := New(Options{Sessions: s, State: st, StatePath: statePath})
+	// A home of its own, so no test reads the real ~/.ssh.
+	m := New(Options{Sessions: s, State: st, StatePath: statePath, Home: filepath.Join(dir, "home")})
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	return m, statePath
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -315,6 +316,122 @@ func TestBuildVersion(t *testing.T) {
 	} {
 		if got := buildVersion(c.v, c.info); got != c.want {
 			t.Errorf("buildVersion(%q) = %q, want %q", c.v, got, c.want)
+		}
+	}
+}
+
+func importApp(t *testing.T) (*app, *bytes.Buffer) {
+	t.Helper()
+	a, out := newApp(t)
+	a.home = t.TempDir()
+	os.MkdirAll(filepath.Join(a.home, ".ssh"), 0o700)
+	os.WriteFile(filepath.Join(a.home, ".ssh", "config"), []byte("Host *.corp\n    User me\nHost app.corp\n    Port 2200\nHost nas\n    HostName 192.168.1.20\n"), 0o600)
+	os.WriteFile(filepath.Join(a.home, ".ssh", "known_hosts"), []byte("db.corp ssh-ed25519 AAAA\n|1|a=|b= ssh-ed25519 AAAA\n"), 0o600)
+	return a, out
+}
+
+func exitCode(err error) int {
+	var ee *exitError
+	if errors.As(err, &ee) {
+		return ee.code
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func TestImportPreviewApplyRerun(t *testing.T) {
+	a, out := importApp(t)
+	before, _ := os.ReadFile(a.s.Path)
+	// nas has the address of home/nas: skipped, so the exit code is 2.
+	if code := exitCode(a.importCmd([]string{"ssh-config"})); code != 2 {
+		t.Fatalf("preview exit %d\n%s", code, out)
+	}
+	for _, want := range []string{"Preview", "+ imported/app.corp  me@app.corp:2200", "User me    from ~/.ssh/config:2 (Host *.corp)", "- imported/nas", "already in redial as home/nas", "1 to import, 0 already there, 1 skipped."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("preview lacks %q:\n%s", want, out)
+		}
+	}
+	if after, _ := os.ReadFile(a.s.Path); string(after) != string(before) {
+		t.Fatal("a preview wrote the file")
+	}
+
+	out.Reset()
+	if code := exitCode(a.importCmd([]string{"ssh-config", "--apply", "--host", "app*"})); code != 0 {
+		t.Fatalf("apply exit %d\n%s", code, out)
+	}
+	data, _ := os.ReadFile(a.s.Path)
+	if !strings.HasPrefix(string(data), sessionsFile) || !strings.HasSuffix(string(data), "Host imported/app.corp\n\tHostName app.corp\n\tUser me\n\tPort 2200\n") {
+		t.Fatalf("file:\n%s", data)
+	}
+	out.Reset()
+	if code := exitCode(a.importCmd([]string{"ssh-config", "--apply", "--host", "app*", "--json"})); code != 0 {
+		t.Fatalf("rerun exit %d", code)
+	}
+	var r jsonReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("json: %v\n%s", err, out)
+	}
+	if len(r.Items) != 1 || r.Items[0].Action != "present" || r.Summary["present"] != 1 || !r.Applied {
+		t.Fatalf("rerun report %+v", r)
+	}
+}
+
+func TestImportKnownHostsJSON(t *testing.T) {
+	a, out := importApp(t)
+	if code := exitCode(a.importCmd([]string{"known-hosts", "--into", "", "--json"})); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	var r jsonReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatal(err)
+	}
+	it := r.Items[0]
+	if it.Path != "db.corp" || it.User != "me" || it.Options[1].From != "~/.ssh/config:2 (Host *.corp)" {
+		t.Fatalf("item %+v", it)
+	}
+	if len(r.Notes) != 1 || !strings.Contains(r.Notes[0], "1 hashed (line 2)") {
+		t.Fatalf("notes %q", r.Notes)
+	}
+	out.Reset()
+	a.importCmd([]string{"known-hosts", "--no-ssh-config", "--json"})
+	var plain jsonReport
+	json.Unmarshal(out.Bytes(), &plain)
+	if plain.Items[0].User != "" || len(plain.Items[0].Options) != 1 {
+		t.Fatalf("--no-ssh-config %+v", plain.Items[0])
+	}
+}
+
+func TestImportCommandsFromAnotherFile(t *testing.T) {
+	a, out := importApp(t)
+	other := filepath.Join(a.home, "team.conf")
+	os.WriteFile(other, []byte("Host legacy\n    HostName 192.0.2.40\n    ProxyCommand nc %h %p\n"), 0o600)
+	if code := exitCode(a.importCmd([]string{"ssh-config", other})); code != 2 || !strings.Contains(out.String(), "use --allow-commands") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	out.Reset()
+	if code := exitCode(a.importCmd([]string{"ssh-config", other, "--allow-commands"})); code != 0 || !strings.Contains(out.String(), "runs a command: ProxyCommand") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+}
+
+func TestImportArguments(t *testing.T) {
+	a, out := importApp(t)
+	if err := a.importCmd([]string{"--help"}); err != nil || !strings.HasPrefix(out.String(), "usage: redial import") {
+		t.Fatalf("help: %v %q", err, out)
+	}
+	for _, args := range [][]string{
+		{},
+		{"csv"},
+		{"ssh-config", "--nope"},
+		{"ssh-config", "--no-ssh-config"},
+		{"ssh-config", "a", "b"},
+		{"ssh-config", "--into"},
+		{"ssh-config", filepath.Join(a.home, "missing")},
+	} {
+		if err := a.importCmd(args); err == nil || exitCode(err) != 1 {
+			t.Errorf("%q: err %v", args, err)
 		}
 	}
 }
