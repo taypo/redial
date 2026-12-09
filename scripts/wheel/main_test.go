@@ -2,8 +2,10 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"os"
@@ -82,6 +84,35 @@ func TestBuild(t *testing.T) {
 		order = append(order, f.Name)
 		if f.Name == "redial-1.0.0.data/scripts/redial" && f.Mode().Perm() != 0o755 {
 			t.Errorf("script mode %v", f.Mode())
+		}
+	}
+	// PyPI refuses an entry with a data descriptor (flag bit 3), and the
+	// local headers must agree with the central directory.
+	raw, _ := os.ReadFile(files[3])
+	if bytes.Contains(raw, []byte("PK\x07\x08")) {
+		t.Error("the wheel has a data descriptor signature")
+	}
+	for _, f := range z.File {
+		if f.Flags&0x8 != 0 {
+			t.Errorf("%s has the data descriptor flag", f.Name)
+		}
+		if f.ReaderVersion < 20 || f.CreatorVersion&0xff < 20 {
+			t.Errorf("%s: version %d/%d, Deflate needs 2.0", f.Name, f.ReaderVersion, f.CreatorVersion&0xff)
+		}
+		if m := f.ModifiedDate >> 5 & 0xf; m < 1 || m > 12 || f.ModifiedDate&0x1f == 0 {
+			t.Errorf("%s: invalid DOS date %#x", f.Name, f.ModifiedDate)
+		}
+		off, err := f.DataOffset()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The local header ends right before the data; its fixed part is
+		// 30 bytes at the offset the central directory gives.
+		hdr := int64(30 + len(f.Name) + len(f.Extra))
+		local := raw[off-hdr:]
+		if string(local[:4]) != "PK\x03\x04" || binary.LittleEndian.Uint16(local[6:]) != f.Flags ||
+			binary.LittleEndian.Uint16(local[8:]) != f.Method || binary.LittleEndian.Uint32(local[14:]) != f.CRC32 {
+			t.Errorf("%s: local header does not match the central directory", f.Name)
 		}
 	}
 	if order[len(order)-1] != "redial-1.0.0.dist-info/RECORD" {
