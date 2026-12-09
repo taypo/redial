@@ -96,6 +96,12 @@ func TestBuild(t *testing.T) {
 		if f.Flags&0x8 != 0 {
 			t.Errorf("%s has the data descriptor flag", f.Name)
 		}
+		if f.ReaderVersion < 20 || f.CreatorVersion&0xff < 20 {
+			t.Errorf("%s: version %d/%d, Deflate needs 2.0", f.Name, f.ReaderVersion, f.CreatorVersion&0xff)
+		}
+		if m := f.ModifiedDate >> 5 & 0xf; m < 1 || m > 12 || f.ModifiedDate&0x1f == 0 {
+			t.Errorf("%s: invalid DOS date %#x", f.Name, f.ModifiedDate)
+		}
 		off, err := f.DataOffset()
 		if err != nil {
 			t.Fatal(err)

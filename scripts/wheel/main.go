@@ -264,10 +264,17 @@ func writeWheel(out, version string, plat []string, bin []byte, mtime time.Time,
 		if err := fw.Close(); err != nil {
 			return "", err
 		}
+		// CreateRaw takes the header as it is, so what CreateHeader would
+		// fill in is set here: version 2.0 (Deflate) and the DOS time.
+		date, clock := dosTime(mtime.UTC())
 		h := &zip.FileHeader{
 			Name:               e.path,
 			Method:             zip.Deflate,
+			ReaderVersion:      20,
+			CreatorVersion:     20,
 			Modified:           mtime.UTC(),
+			ModifiedDate:       date,  //nolint:staticcheck // CreateRaw writes these as given; Modified alone leaves them zero
+			ModifiedTime:       clock, //nolint:staticcheck // as above
 			CRC32:              crc32.ChecksumIEEE(e.data),
 			CompressedSize64:   uint64(comp.Len()),
 			UncompressedSize64: uint64(len(e.data)),
@@ -286,4 +293,11 @@ func writeWheel(out, version string, plat []string, bin []byte, mtime time.Time,
 	}
 	file := filepath.Join(out, name+"-"+version+"-py3-none-"+strings.Join(plat, ".")+".whl")
 	return file, os.WriteFile(file, buf.Bytes(), 0o644)
+}
+
+// dosTime encodes t as a ZIP (MS-DOS) date and time, to two seconds.
+func dosTime(t time.Time) (date, clock uint16) {
+	date = uint16((t.Year()-1980)<<9 | int(t.Month())<<5 | t.Day())
+	clock = uint16(t.Hour()<<11 | t.Minute()<<5 | t.Second()/2)
+	return date, clock
 }
