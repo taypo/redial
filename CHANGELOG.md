@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.1](https://github.com/taypo/redial/compare/v1.0.0...v1.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* build wheels that PyPI accepts ([#63](https://github.com/taypo/redial/issues/63)) ([d3b68a8](https://github.com/taypo/redial/commit/d3b68a899eb375e6ee6eecfbed3deaa4d54f2317))
+* report the release version from go install ([#64](https://github.com/taypo/redial/issues/64)) ([fc47ecf](https://github.com/taypo/redial/commit/fc47ecf573cfa3977071a6f8f1c5b24f9b83212a))
+
 ## [1.0.0](https://github.com/taypo/redial/compare/0.9...v1.0.0) (2026-12-09)
 
 
