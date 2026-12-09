@@ -66,6 +66,19 @@ redial list --names | grep -qx 'work/web-3' || \
 path; folders need no separate creation. Any ssh option goes in with
 `-o Key=Value`, repeatable.
 
+## Import hosts
+
+```sh
+redial import ssh-config --json            # plan only: writes nothing
+redial import ssh-config --apply           # into imported/
+redial import known-hosts --into lab --host 'web*' --apply
+```
+
+Show the user the plan (without `--apply`) and import only after they agree.
+Exit status 2 means some hosts were skipped (`action` other than `add` or
+`present` in the JSON); never retry with `--allow-commands`,
+`--include-duplicates` or `--rename` unless the user asks.
+
 ## Change or rename a host
 
 There is no edit command. Either remove and add again (after the user agrees),

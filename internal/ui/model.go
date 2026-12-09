@@ -32,6 +32,9 @@ type Options struct {
 	BrowseCommand string
 	// SSHDir holds the public keys offered by copy key; ~/.ssh by default.
 	SSHDir string
+	// Home is the user's home directory: ~/.ssh/config and known_hosts
+	// are read from it for copy and import. os.UserHomeDir by default.
+	Home string
 	// Legacy lists redial 0.x installs found on PATH; the user is asked once
 	// whether to remove them.
 	Legacy []legacy.Install
@@ -74,6 +77,7 @@ type Model struct {
 
 	browse string
 	sshDir string
+	home   string
 	sync   *syncer // nil when sync is not set up
 
 	width, height int
@@ -85,11 +89,12 @@ func New(o Options) *Model {
 	in.Prompt = "/ "
 	in.Placeholder = "search hosts"
 	m := &Model{s: o.Sessions, st: o.State, statePath: o.StatePath, input: in, width: 80, height: 24,
-		browse: o.BrowseCommand, sshDir: o.SSHDir}
-	if m.sshDir == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			m.sshDir = filepath.Join(home, ".ssh")
-		}
+		browse: o.BrowseCommand, sshDir: o.SSHDir, home: o.Home}
+	if m.home == "" {
+		m.home, _ = os.UserHomeDir()
+	}
+	if m.sshDir == "" && m.home != "" {
+		m.sshDir = filepath.Join(m.home, ".ssh")
 	}
 	m.reveal(m.st.Selected)
 	m.refresh()
@@ -200,7 +205,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) treeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
-	case "a", "f7", "e", "f9", "E", "r", "n", "f6", "d", "f8", "delete", "D",
+	case "a", "f7", "e", "f9", "E", "r", "n", "f6", "d", "f8", "delete", "D", "i",
 		"K", "shift+up", "ctrl+up", "alt+up", "J", "shift+down", "ctrl+down", "alt+down":
 		m.freshen()
 	}
@@ -256,6 +261,8 @@ func (m *Model) treeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.overlay = newHostForm(nil, m.currentFolder())
 	case "D":
 		m.duplicate(n)
+	case "i":
+		m.startImport()
 	case "e", "f9":
 		return m, m.edit(n)
 	case "E":

@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/taypo/redial/internal/importer"
 	"github.com/taypo/redial/internal/session"
 	"github.com/taypo/redial/internal/sshconfig"
 )
@@ -78,6 +79,9 @@ type hostForm struct {
 	otherOrig map[string][]sshconfig.DirectiveKV
 	// after is the host a duplicate goes after, by path; "" otherwise.
 	after string
+	// deferred are the values ~/.ssh/config gives every host that a copied
+	// host left to ssh: written on it when its folder would overrule them.
+	deferred []importer.Option
 }
 
 func newForm(mode formMode, editing *session.Node) *hostForm {
@@ -186,15 +190,39 @@ func newHostForm(editing *session.Node, folder string) *hostForm {
 }
 
 // newCopyForm opens the add form filled from a read-only host, so it can be
-// copied into the sessions file.
-func newCopyForm(n *session.Node) *hostForm {
+// copied into the sessions file. With the user's ssh config at hand, the
+// form gets what ssh resolves for the name, as redial import does: the
+// settings of the wildcard blocks that match it too, since under a folder
+// the name no longer matches them.
+func newCopyForm(n *session.Node, user *importer.Config) *hostForm {
 	f := newForm(addHost, nil)
 	f.title = "Copy " + n.Name + " into redial"
 	f.inputs[0].SetValue(n.Name)
-	dirs := n.Block.Directives()
-	if n.Block.Get("HostName") == "" {
-		// ssh used the alias as the host name.
-		dirs = append([]sshconfig.DirectiveKV{{Key: "HostName", Value: n.Name}}, dirs...)
+	var dirs []sshconfig.DirectiveKV
+	if user.HasName(n.Name) {
+		c := importer.ForName(user, n.Name)
+		dirs = c.Directives()
+		f.deferred = c.Deferred
+		if c.Conflict != "" {
+			f.err = "Check before saving: " + c.Conflict
+		}
+		// The form adds RequestTTY yes to a RemoteCommand that has none;
+		// keep what ssh used instead.
+		if c.Get("RemoteCommand") != "" && c.Get("RequestTTY") == "" {
+			tty := "auto"
+			for _, d := range c.Deferred {
+				if strings.EqualFold(d.Key, "RequestTTY") {
+					tty = d.Value
+				}
+			}
+			dirs = append(dirs, sshconfig.DirectiveKV{Key: "RequestTTY", Value: tty})
+		}
+	} else {
+		dirs = n.Block.Directives()
+		if n.Block.Get("HostName") == "" {
+			// ssh used the alias as the host name.
+			dirs = append([]sshconfig.DirectiveKV{{Key: "HostName", Value: n.Name}}, dirs...)
+		}
 	}
 	f.fill(dirs)
 	f.advanced = f.hasAdvanced()
@@ -542,6 +570,7 @@ func (f *hostForm) submit(m *Model) tea.Cmd {
 		if f.after != "" {
 			after = m.s.Find(f.after)
 		}
+		dirs = keepDeferred(dirs, f.deferred, m.s.InheritedAt(f.name()))
 		n, err := m.s.AddHostAfter(f.name(), dirs, after)
 		if err != nil {
 			f.err = err.Error()
@@ -723,4 +752,24 @@ func hints(w int, hs [][2]string) string {
 		parts = append(parts, stKey.Render(h[0])+" "+stDim.Render(h[1]))
 	}
 	return ansi.Truncate(strings.Join(parts, "   "), w, "")
+}
+
+// keepDeferred adds the values ~/.ssh/config gives every host that the
+// folder defaults would overrule, unless the form sets them itself: a
+// copied host then connects as it did.
+func keepDeferred(dirs []sshconfig.DirectiveKV, deferred []importer.Option, inherited []sshconfig.DirectiveKV) []sshconfig.DirectiveKV {
+	sets := func(list []sshconfig.DirectiveKV, key string) bool {
+		for _, d := range list {
+			if importer.Slot(d.Key) == importer.Slot(key) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, d := range deferred {
+		if sets(inherited, d.Key) && !sets(dirs, d.Key) {
+			dirs = append(dirs, d.DirectiveKV)
+		}
+	}
+	return dirs
 }

@@ -245,6 +245,49 @@ func TestReadOnlyRefusesEdits(t *testing.T) {
 	}
 }
 
+func TestCopyResolvesLikeImport(t *testing.T) {
+	m, _ := newModel(t, state.State{})
+	cfg := "Host *.corp\n\tUser me\n\tProxyJump bastion\nHost web.corp\n\tPort 2222\nHost *\n\tServerAliveInterval 30\n"
+	os.MkdirAll(filepath.Join(m.home, ".ssh"), 0o700)
+	os.WriteFile(filepath.Join(m.home, ".ssh", "config"), []byte(cfg), 0o600)
+	ext := sshconfigParse(cfg)
+	m.s.SetExternal([]session.External{{Name: "web.corp", Block: ext.Find("web.corp")}})
+	m.refresh()
+	m.selectPath("ssh config/web.corp")
+	press(m, "e")
+	f, ok := m.overlay.(*hostForm)
+	if !ok {
+		t.Fatalf("overlay %+v", m.overlay)
+	}
+	f.inputs[0].SetValue("corp/web")
+	press(m, "enter")
+	// The wildcard's User and ProxyJump come along; Host * stays with ssh.
+	want := "Host corp/web\n\tHostName web.corp\n\tUser me\n\tPort 2222\n\tProxyJump bastion\n"
+	if got := fileContent(t, m); !strings.Contains(got, want) {
+		t.Fatalf("file:\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestCopyKeepsRequestTTY(t *testing.T) {
+	m, _ := newModel(t, state.State{})
+	cfg := "Host *\n\tProxyJump j1\nHost box\n\tHostName 192.0.2.40\n\tProxyCommand nc %h %p\n\tRemoteCommand tmux attach\n"
+	os.MkdirAll(filepath.Join(m.home, ".ssh"), 0o700)
+	os.WriteFile(filepath.Join(m.home, ".ssh", "config"), []byte(cfg), 0o600)
+	ext := sshconfigParse(cfg)
+	m.s.SetExternal([]session.External{{Name: "box", Block: ext.Find("box")}})
+	m.refresh()
+	m.selectPath("ssh config/box")
+	press(m, "e")
+	m.overlay.(*hostForm).inputs[0].SetValue("copied/box")
+	press(m, "enter")
+	got := fileContent(t, m)
+	// ProxyJump from Host * wins over the later ProxyCommand, as in ssh;
+	// RequestTTY stays auto rather than the yes the form adds.
+	if strings.Contains(got, "ProxyCommand") || !strings.Contains(got, "RemoteCommand tmux attach") || !strings.Contains(got, "RequestTTY auto") {
+		t.Fatalf("file:\n%s", got)
+	}
+}
+
 func TestMoveKeys(t *testing.T) {
 	m, _ := newModel(t, state.State{Selected: "work/azure/gw-1"})
 	press(m, "K")

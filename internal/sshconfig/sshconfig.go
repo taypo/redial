@@ -684,8 +684,16 @@ func (b *Block) Matches(name string) bool {
 	if b.Kind != HostBlock {
 		return false
 	}
+	return MatchList(b.Patterns(), name)
+}
+
+// MatchList reports whether name matches a Host pattern list the way ssh
+// reads one: a negated pattern that matches rules the name out, otherwise
+// any matching pattern counts. Matching is exact; callers that follow ssh's
+// case rules lower both sides.
+func MatchList(patterns []string, name string) bool {
 	matched := false
-	for _, p := range b.Patterns() {
+	for _, p := range patterns {
 		if neg := strings.HasPrefix(p, "!"); neg {
 			if glob(p[1:], name) {
 				return false

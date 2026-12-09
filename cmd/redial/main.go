@@ -14,6 +14,7 @@ import (
 
 	"github.com/taypo/redial/internal/config"
 	"github.com/taypo/redial/internal/gitsync"
+	"github.com/taypo/redial/internal/importer"
 	"github.com/taypo/redial/internal/legacy"
 	"github.com/taypo/redial/internal/paths"
 	"github.com/taypo/redial/internal/session"
@@ -45,20 +46,24 @@ func main() {
 		var ee *exitError
 		if errors.As(err, &ee) {
 			if ee.msg != "" {
-				fmt.Fprintln(os.Stderr, "redial:", ee.msg)
+				fmt.Fprintln(os.Stderr, "redial:", importer.PrintableLines(ee.msg))
 			}
 			os.Exit(ee.code)
 		}
-		fmt.Fprintln(os.Stderr, "redial:", err)
+		fmt.Fprintln(os.Stderr, "redial:", importer.PrintableLines(err.Error()))
 		os.Exit(1)
 	}
 }
 
-// loadSessions reads the sessions file and the read-only ~/.ssh/config hosts.
-func loadSessions() (*session.Sessions, error) {
+// loadSessions reads the sessions file and, with external, the read-only
+// ~/.ssh/config hosts.
+func loadSessions(external bool) (*session.Sessions, error) {
 	s, err := session.Load(paths.Sessions())
 	if err != nil {
 		return nil, err
+	}
+	if !external {
+		return s, nil
 	}
 	var ext []session.External
 	for _, h := range userhosts.Load(paths.UserSSHConfig(), paths.Home(), paths.Sessions()) {
@@ -79,23 +84,41 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return nil
 		}
 	}
-	a := &app{statePath: paths.State(), legacyState: paths.LegacyState(), out: stdout, err: stderr}
+	a := &app{statePath: paths.State(), legacyState: paths.LegacyState(), home: paths.Home(), out: stdout, err: stderr}
 	if len(args) > 0 && args[0] == "sync" {
 		return syncCmd(args[1:], a)
 	}
 	if len(args) > 0 && args[0] == "agent" {
 		return agentCmd(args[1:], a)
 	}
+	// Import's arguments are read before anything else happens, so a bad
+	// one reads and changes nothing.
+	var imp importFlags
+	if len(args) > 0 && args[0] == "import" {
+		var err error
+		imp, err = parseImport(args[1:])
+		if errors.Is(err, errImportHelp) {
+			fmt.Fprintln(stdout, importUsage)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 	cfg, cfgErr := config.Load(paths.Config())
-	if len(args) > 0 && (args[0] == "add" || args[0] == "rm") && cfgErr == nil {
+	// A command that writes pulls first; an import preview writes nothing
+	// and does not sync.
+	writes := len(args) > 0 && (args[0] == "add" || args[0] == "rm" || args[0] == "import" && imp.apply)
+	if writes && cfgErr == nil {
 		r, err := openSync(cfg)
 		if err != nil {
-			fmt.Fprintln(stderr, "redial:", err)
+			fmt.Fprintln(stderr, "redial:", importer.PrintableLines(err.Error()))
 		}
 		a.sync = r
 		a.pull()
 	}
-	s, err := loadSessions()
+	// An address-only import has no use for ~/.ssh/config.
+	s, err := loadSessions(!imp.noSSHConfig)
 	if err != nil {
 		return err
 	}
@@ -111,6 +134,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return a.add(args[1:])
 		case "rm":
 			return a.rm(args[1:])
+		case "import":
+			return a.runImport(imp)
 		case "completion":
 			return a.completion(args[1:])
 		case "__complete":

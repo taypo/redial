@@ -14,6 +14,7 @@ import (
 
 	"github.com/taypo/redial/internal/clipboard"
 	"github.com/taypo/redial/internal/connect"
+	"github.com/taypo/redial/internal/importer"
 	"github.com/taypo/redial/internal/legacy"
 	"github.com/taypo/redial/internal/session"
 	"github.com/taypo/redial/internal/sshconfig"
@@ -117,7 +118,7 @@ func (m *Model) edit(n *session.Node) tea.Cmd {
 	case n.ReadOnly && n.IsFolder():
 		m.fail("The ssh config folder has no settings; edit ~/.ssh/config")
 	case n.ReadOnly:
-		m.overlay = newCopyForm(n)
+		m.overlay = newCopyForm(n, m.userConfig())
 	case n.IsFolder():
 		m.overlay = newFolderForm(n, m.s.FolderSettings(n.Path()))
 	default:
@@ -535,7 +536,7 @@ func (m *Model) duplicate(n *session.Node) {
 	case n.IsFolder():
 		m.fail("Select a host to duplicate")
 	case n.ReadOnly:
-		m.overlay = newCopyForm(n)
+		m.overlay = newCopyForm(n, m.userConfig())
 	default:
 		name, prev := m.nextName(n.Path())
 		f := newDuplicateForm(n, name)
@@ -570,4 +571,17 @@ func (m *Model) nextName(path string) (name, prev string) {
 			prev = name
 		}
 	}
+}
+
+// userConfig reads ~/.ssh/config for copy and import; nil when there is none
+// or it cannot be read.
+func (m *Model) userConfig() *importer.Config {
+	if m.home == "" {
+		return nil
+	}
+	c, err := importer.LoadConfig(filepath.Join(m.home, ".ssh", "config"), m.home)
+	if err != nil {
+		return nil
+	}
+	return c
 }

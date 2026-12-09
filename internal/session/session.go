@@ -174,6 +174,15 @@ func (s *Sessions) Reload() error {
 	return nil
 }
 
+// Copy returns a detached copy of the sessions as they are in memory, for
+// trying changes out: nodes of s stay valid whatever is done to the copy.
+func (s *Sessions) Copy() *Sessions {
+	c := &Sessions{Path: s.Path, File: sshconfig.Parse(s.File.Bytes()), disk: s.disk, diskExists: s.diskExists,
+		emptyFolders: append([]string(nil), s.emptyFolders...), savedEmpty: append([]string(nil), s.savedEmpty...)}
+	c.rebuild()
+	return c
+}
+
 // Rollback drops unsaved changes by going back to the file as it was last
 // read or written, without reading it again: it works even when the file
 // cannot be read, so a change whose save failed never rides along with a
@@ -387,26 +396,8 @@ func (s *Sessions) Inherited(n *Node) []Inherited {
 	for _, d := range n.Block.Directives() {
 		set[strings.ToLower(d.Key)] = true
 	}
-	name := n.Path()
-	var order []*sshconfig.Block
-	used := map[*sshconfig.Block]bool{}
-	for p := parentPath(name); p != ""; p = parentPath(p) {
-		if b := s.FolderSettings(p); b != nil {
-			order = append(order, b)
-			used[b] = true
-		}
-	}
-	for _, b := range s.File.Hosts() {
-		if used[b] || b == n.Block || !b.Matches(name) {
-			continue
-		}
-		if _, single := b.Name(); single {
-			continue // another concrete host, e.g. a duplicate name
-		}
-		order = append(order, b)
-	}
 	var out []Inherited
-	for _, b := range order {
+	for _, b := range s.inheritFrom(n.Path(), n.Block) {
 		for _, d := range b.Directives() {
 			if !commandLine(d.Key) {
 				continue
@@ -416,6 +407,44 @@ func (s *Sessions) Inherited(n *Node) []Inherited {
 		}
 		for _, d := range b.Directives() {
 			set[strings.ToLower(d.Key)] = true
+		}
+	}
+	return out
+}
+
+// inheritFrom lists the blocks a host at name, with block own, takes
+// defaults from: the nearest folder first, then the other matching wildcard
+// blocks in file order.
+func (s *Sessions) inheritFrom(name string, own *sshconfig.Block) []*sshconfig.Block {
+	var order []*sshconfig.Block
+	used := map[*sshconfig.Block]bool{}
+	for p := parentPath(name); p != ""; p = parentPath(p) {
+		if b := s.FolderSettings(p); b != nil {
+			order = append(order, b)
+			used[b] = true
+		}
+	}
+	for _, b := range s.File.Hosts() {
+		if used[b] || b == own || !b.Matches(name) {
+			continue
+		}
+		if _, single := b.Name(); single {
+			continue // another concrete host, e.g. a duplicate name
+		}
+		order = append(order, b)
+	}
+	return order
+}
+
+// InheritedAt returns what a new host at path would take from folder
+// defaults and other wildcard blocks, in the order redial passes it.
+func (s *Sessions) InheritedAt(path string) []sshconfig.DirectiveKV {
+	var out []sshconfig.DirectiveKV
+	for _, b := range s.inheritFrom(path, nil) {
+		for _, d := range b.Directives() {
+			if commandLine(d.Key) {
+				out = append(out, d)
+			}
 		}
 	}
 	return out

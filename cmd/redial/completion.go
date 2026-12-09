@@ -56,7 +56,7 @@ _redial() {
 	COMPREPLY=()
 	if [ "$n" -le 2 ]; then
 		_redial_hosts
-		_redial_add list add rm sync agent completion version "${hosts[@]}"
+		_redial_add list add rm import sync agent completion version "${hosts[@]}"
 	elif [ "$sub" = rm ]; then
 		_redial_hosts
 		_redial_add "${hosts[@]}"
@@ -64,6 +64,10 @@ _redial() {
 		_redial_add bash zsh fish
 	elif [ "$sub" = agent ]; then
 		_redial_add install uninstall status
+	elif [ "$sub" = import ] && [ "$n" -eq 3 ]; then
+		_redial_add ssh-config known-hosts
+	elif [ "$sub" = import ]; then
+		_redial_add --apply --into --host --json --rename --include-duplicates --allow-commands --no-ssh-config
 	fi
 }
 complete -F _redial redial
@@ -75,13 +79,18 @@ _redial() {
 	local -a hosts
 	hosts=(${(f)"$(redial __complete 2>/dev/null)"})
 	if (( CURRENT == 2 )); then
-		_alternative 'commands:command:(list add rm sync agent completion version)' 'hosts:host:compadd -a hosts'
+		_alternative 'commands:command:(list add rm import sync agent completion version)' 'hosts:host:compadd -a hosts'
 	elif [[ $words[2] == rm ]]; then
 		compadd -a hosts
 	elif [[ $words[2] == completion ]]; then
 		compadd bash zsh fish
 	elif [[ $words[2] == agent ]]; then
 		compadd install uninstall status
+	elif [[ $words[2] == import ]] && (( CURRENT == 3 )); then
+		compadd ssh-config known-hosts
+	elif [[ $words[2] == import ]]; then
+		compadd -- --apply --into --host --json --rename --include-duplicates --allow-commands --no-ssh-config
+		_files
 	fi
 }
 if [[ $zsh_eval_context[-1] == loadautofunc ]]; then
@@ -93,11 +102,13 @@ fi
 
 const fishCompletion = `# fish completion for redial
 complete -c redial -f
-complete -c redial -n __fish_use_subcommand -a 'list add rm sync agent completion version'
+complete -c redial -n __fish_use_subcommand -a 'list add rm import sync agent completion version'
 complete -c redial -n __fish_use_subcommand -a '(redial __complete 2>/dev/null)'
 complete -c redial -n '__fish_seen_subcommand_from rm' -a '(redial __complete 2>/dev/null)'
 complete -c redial -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
 complete -c redial -n '__fish_seen_subcommand_from agent' -a 'install uninstall status'
+complete -c redial -n '__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from ssh-config known-hosts' -a 'ssh-config known-hosts'
+complete -c redial -n '__fish_seen_subcommand_from ssh-config known-hosts' -F -a '--apply --into --host --json --rename --include-duplicates --allow-commands --no-ssh-config'
 `
 
 func (a *app) completion(args []string) error {
