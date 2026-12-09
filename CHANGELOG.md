@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/taypo/redial/compare/v1.0.1...v1.1.0) (2026-12-09)
+
+
+### Features
+
+* import hosts from ssh_config and known_hosts ([#66](https://github.com/taypo/redial/issues/66)) ([e4daf47](https://github.com/taypo/redial/commit/e4daf478e79c57cd143acd681be2536078dc9a99)), closes [#32](https://github.com/taypo/redial/issues/32)
+
 ## [1.0.1](https://github.com/taypo/redial/compare/v1.0.0...v1.0.1) (2026-12-09)
 
 
