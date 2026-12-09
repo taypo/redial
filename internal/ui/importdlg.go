@@ -74,25 +74,25 @@ func (m *Model) openImport(knownHosts bool) {
 	// known_hosts lists every address ever reached, often hundreds: start
 	// with none ticked there, and filter then tick with ctrl+a.
 	d := newImportDialog(m, source, cands, notes, !knownHosts)
-	d.defaults = user.Globals()
+	d.user = user
 	d.replan(m)
 	m.overlay = d
 }
 
 // importDialog picks the hosts to import and the folder they go to.
 type importDialog struct {
-	source   string
-	cands    []importer.Candidate
-	notes    []string
-	folder   textinput.Model
-	filter   textinput.Model
-	onFold   bool // the folder input has the keys
-	items    []importer.Item
-	ticked   map[string]bool // by candidate name
-	defaults []importer.Option
-	visible  []int // indexes into items
-	cursor   int   // index into visible
-	err      string
+	source  string
+	cands   []importer.Candidate
+	notes   []string
+	folder  textinput.Model
+	filter  textinput.Model
+	onFold  bool // the folder input has the keys
+	items   []importer.Item
+	ticked  map[string]bool // by candidate name
+	user    *importer.Config
+	visible []int // indexes into items
+	cursor  int   // index into visible
+	err     string
 }
 
 func newImportDialog(m *Model, source string, cands []importer.Candidate, notes []string, tick bool) *importDialog {
@@ -116,7 +116,7 @@ func newImportDialog(m *Model, source string, cands []importer.Candidate, notes 
 // replan works out again what each host would do, for the folder typed
 // and the hosts ticked: only those take a name or an address.
 func (d *importDialog) replan(m *Model) {
-	d.items = importer.Plan(m.s, d.cands, importer.Options{Into: d.folder.Value(), Defaults: d.defaults,
+	d.items = importer.Plan(m.s, d.cands, importer.Options{Into: d.folder.Value(), UserConfig: d.user,
 		Claim: func(name string) bool { return d.ticked[name] }})
 	d.refilter()
 }
@@ -180,7 +180,8 @@ func (d *importDialog) update(m *Model, msg tea.Msg) tea.Cmd {
 			return nil
 		}
 	case "ctrl+a":
-		// Tick every host shown; with all of them ticked, untick them.
+		// Tick every host shown; with all of them ticked, untick every
+		// one shown, those waiting behind a duplicate too.
 		all := true
 		for _, i := range d.visible {
 			if it := d.items[i]; it.Action == importer.Add && !d.ticked[it.Name] {
@@ -188,7 +189,7 @@ func (d *importDialog) update(m *Model, msg tea.Msg) tea.Cmd {
 			}
 		}
 		for _, i := range d.visible {
-			if it := d.items[i]; it.Action == importer.Add {
+			if it := d.items[i]; all || it.Action == importer.Add {
 				d.ticked[it.Name] = !all
 			}
 		}
@@ -221,11 +222,26 @@ func (d *importDialog) edit(m *Model, msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-// confirm asks before importing the ticked hosts.
+// confirm checks the ticked hosts with ssh and asks before importing them.
 func (d *importDialog) confirm(m *Model) {
 	items := d.chosen()
 	if len(items) == 0 {
 		d.err = "No host is ticked; space ticks one"
+		return
+	}
+	importer.Verify(m.s, items)
+	var refused []string
+	var ok []importer.Item
+	for _, it := range items {
+		if it.Action == importer.Add {
+			ok = append(ok, it)
+		} else {
+			refused = append(refused, importer.Printable(it.Path)+": "+it.Reason)
+		}
+	}
+	items = ok
+	if len(items) == 0 {
+		d.err = "None can be imported as it connects now: " + strings.Join(refused, "; ")
 		return
 	}
 	into := strings.Trim(strings.TrimSpace(d.folder.Value()), "/")
@@ -236,6 +252,9 @@ func (d *importDialog) confirm(m *Model) {
 	msg := []string{fmt.Sprintf("Import %s from %s into %s?", plural(len(items), "host"), d.source, where)}
 	if left := len(d.items) - len(items); left > 0 {
 		msg = append(msg, fmt.Sprintf("%d not imported (unticked, already there or skipped).", left))
+	}
+	for _, r := range refused {
+		msg = append(msg, "Skipped "+r)
 	}
 	m.overlay = &confirmDialog{title: "Import", message: msg,
 		onYes: func(m *Model) error {

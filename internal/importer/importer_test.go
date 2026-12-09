@@ -13,7 +13,6 @@ import (
 
 	"github.com/taypo/redial/internal/connect"
 	"github.com/taypo/redial/internal/session"
-	"github.com/taypo/redial/internal/sshconfig"
 )
 
 // userConfig is a ~/.ssh/config in the shape the issue describes: wildcard
@@ -614,17 +613,24 @@ func lineDiff(a, b string) string {
 
 func TestSendEnvRemovalIsReported(t *testing.T) {
 	home := t.TempDir()
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh")
+	}
 	c := loadConfig(t, home, "Host *\n    SendEnv LANG FOO\nHost app\n    SendEnv -LANG\nHost other\n    SendEnv BAR\n")
-	items := Plan(loadSessions(t, ""), FromConfig(c, true, c), Options{})
-	if got := actions(items); !reflect.DeepEqual(got, []string{"app invalid", "other add"}) {
+	s := loadSessions(t, "")
+	items := Plan(s, FromConfig(c, true, c), Options{Into: "imp", UserConfig: c})
+	Verify(s, items)
+	if got := actions(items); !reflect.DeepEqual(got, []string{"imp/app invalid", "imp/other add"}) {
 		t.Fatalf("%q", got)
 	}
-	if !strings.Contains(items[0].Reason, "SendEnv") {
+	if !strings.Contains(items[0].Reason, "sendenv") {
 		t.Errorf("reason %q", items[0].Reason)
 	}
 	// Host * removing LANG after -o has sent it: also reported.
 	c2 := loadConfig(t, home, "Host *\n    SendEnv -LANG\nHost app\n    SendEnv LANG\n")
-	if got := actions(Plan(loadSessions(t, ""), FromConfig(c2, true, c2), Options{})); got[0] != "app invalid" {
+	items = Plan(s, FromConfig(c2, true, c2), Options{Into: "imp", UserConfig: c2})
+	Verify(s, items)
+	if got := actions(items); got[0] != "imp/app invalid" {
 		t.Errorf("removal in Host *: %q", got)
 	}
 	// From another file every value is carried: nothing to report.
@@ -846,11 +852,23 @@ func TestDuplicatesUseWhatTheConnectionUses(t *testing.T) {
 	if got := actions(Plan(s, []Candidate{cand("x", "HostName", "192.0.2.1")}, Options{})); got[0] != "x add" {
 		t.Errorf("sessions Host *: %q", got)
 	}
-	// ~/.ssh/config gives every host port 2200: old2 reaches 2200 as well.
-	s = loadSessions(t, "Host old2\n    HostName 192.0.2.5\n")
-	defaults := []Option{{DirectiveKV: sshconfigKV("Port", "2200")}}
-	if got := actions(Plan(s, []Candidate{cand("y", "HostName", "192.0.2.5", "Port", "2200")}, Options{Defaults: defaults})); got[0] != "y duplicate" {
-		t.Errorf("config defaults: %q", got)
+	// ~/.ssh/config gives saved/* port 2200: old2 reaches 2200, not 22.
+	home := t.TempDir()
+	user := loadConfig(t, home, "Host saved/*\n    Port 2200\n")
+	s = loadSessions(t, "Host saved/old2\n    HostName 192.0.2.5\n")
+	if got := actions(Plan(s, []Candidate{cand("y", "HostName", "192.0.2.5", "Port", "2200")}, Options{UserConfig: user})); got[0] != "y duplicate" {
+		t.Errorf("config for saved/*: %q", got)
+	}
+	if got := actions(Plan(s, []Candidate{cand("z", "HostName", "192.0.2.5")}, Options{UserConfig: user})); got[0] != "z add" {
+		t.Errorf("port 22 is another address: %q", got)
+	}
+	// A user on both sides that differs is another login.
+	s2 := loadSessions(t, "Host saved/old3\n    HostName 192.0.2.6\n    User root\n")
+	if got := actions(Plan(s2, []Candidate{cand("w", "HostName", "192.0.2.6", "User", "someone-else")}, Options{})); got[0] != "w add" {
+		t.Errorf("other user: %q", got)
+	}
+	if got := actions(Plan(s2, []Candidate{cand("v", "HostName", "192.0.2.6")}, Options{})); got[0] != "v duplicate" {
+		t.Errorf("no user: %q", got)
 	}
 }
 
@@ -909,4 +927,72 @@ func TestFileChecks(t *testing.T) {
 	}
 }
 
-func sshconfigKV(k, v string) sshconfig.DirectiveKV { return sshconfig.DirectiveKV{Key: k, Value: v} }
+func TestRenameWorksSettingsOutAgain(t *testing.T) {
+	// work/app is taken; the free name work/app-2 sits under a wildcard
+	// block that turns the proxy off, so the jump from Host * has to be
+	// written on the host.
+	home := t.TempDir()
+	user := loadConfig(t, home, "Host *\n    ProxyJump jump\nHost app\n    HostName 192.0.2.1\n")
+	s := loadSessions(t, "Host work/app\n    HostName 192.0.2.200\n\nHost work/app-*\n    ProxyCommand none\n")
+	items := Plan(s, FromConfig(user, true, user), Options{Into: "work", Rename: true, UserConfig: user})
+	if items[0].Path != "work/app-2" || items[0].Get("ProxyJump") != "jump" {
+		t.Fatalf("%s %q", items[0].Path, options(items[0].Candidate))
+	}
+	// Without the wildcard block the jump stays with ssh.
+	s = loadSessions(t, "Host work/app\n    HostName 192.0.2.200\n")
+	items = Plan(s, FromConfig(user, true, user), Options{Into: "work", Rename: true, UserConfig: user})
+	if items[0].Get("ProxyJump") != "" {
+		t.Fatalf("%q", options(items[0].Candidate))
+	}
+	if _, err := exec.LookPath("ssh"); err == nil {
+		Verify(s, items)
+		if items[0].Action != Add {
+			t.Fatalf("verify: %s %s", items[0].Action, items[0].Reason)
+		}
+	}
+}
+
+func TestVerifyCatchesWhatPlanCannot(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh")
+	}
+	home := t.TempDir()
+	// A token ssh refuses only when the host is the one connected to.
+	src := write(t, filepath.Join(home, "team.conf"), "Host app\n    HostName bad%z\nHost good\n    HostName 192.0.2.3\n")
+	c, _ := LoadConfig(src, home)
+	s := loadSessions(t, "")
+	items := Plan(s, FromConfig(c, false, nil), Options{Into: "imp"})
+	Verify(s, items)
+	if got := actions(items); !reflect.DeepEqual(got, []string{"imp/app add", "imp/good add"}) {
+		// ssh cannot read app as it was either: nothing to compare.
+		t.Logf("%q", got)
+	}
+	// A folder default the source does not set changes on purpose.
+	user := loadConfig(t, home, "Host app2\n    HostName 192.0.2.4\n")
+	s = loadSessions(t, "Host team/*\n    User deploy\n    Port 2200\n")
+	items = Plan(s, FromConfig(user, true, user), Options{Into: "team", UserConfig: user})
+	if n := Verify(s, items); n != 0 || items[0].Action != Add {
+		t.Fatalf("folder defaults: %s %s (unchecked %d)", items[0].Action, items[0].Reason, n)
+	}
+	// A config with Match exec is not run.
+	execCfg := write(t, filepath.Join(home, "exec.conf"), "Match exec \"touch "+filepath.Join(home, "ran")+"\"\nHost x\n    HostName 192.0.2.5\n")
+	c, _ = LoadConfig(execCfg, home)
+	items = Plan(loadSessions(t, ""), FromConfig(c, false, nil), Options{})
+	if n := Verify(loadSessions(t, ""), items); n != 1 {
+		t.Errorf("unchecked %d", n)
+	}
+	if _, err := os.Stat(filepath.Join(home, "ran")); err == nil {
+		t.Fatal("Match exec ran")
+	}
+}
+
+func TestNoProbeWhereSSHMightRunSomething(t *testing.T) {
+	home := t.TempDir()
+	for _, content := range []string{"Match\rexec \"true\"\nHost x\n", "Host x\n    RemoteCommand exec bash\n", "MATCH EXEC true\nHost x\n"} {
+		src := write(t, filepath.Join(home, "team.conf"), content)
+		c, _ := LoadConfig(src, home)
+		if cs := FromConfig(c, false, nil); len(cs) == 0 || cs[0].noProbe == "" {
+			t.Errorf("%q: probed", content)
+		}
+	}
+}

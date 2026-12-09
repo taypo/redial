@@ -104,9 +104,9 @@ func parseImport(args []string) (importFlags, error) {
 // candidates reads the source and returns its hosts, and notes about what
 // it could not use.
 // candidates reads the source; it returns its hosts, notes about what it
-// could not use, the number of lines of the source skipped, and what
-// ~/.ssh/config gives every host.
-func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, int, []importer.Option, error) {
+// could not use, the number of lines of the source skipped, and
+// ~/.ssh/config when it is read.
+func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, int, *importer.Config, error) {
 	home := a.home
 	userPath := filepath.Join(home, ".ssh", "config")
 	var user *importer.Config
@@ -125,7 +125,6 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, int, []
 		// redial's own: offering them would import them again.
 		user.SkipFile(a.s.Path)
 	}
-	defaults := user.Globals()
 	var notes []string
 	if f.source == "ssh-config" {
 		file := f.file
@@ -141,7 +140,7 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, int, []
 			}
 			c.SkipFile(a.s.Path)
 		}
-		return importer.FromConfig(c, trusted, user), c.Problems, 0, defaults, nil
+		return importer.FromConfig(c, trusted, user), c.Problems, 0, user, nil
 	}
 	file := f.file
 	if file == "" {
@@ -157,11 +156,7 @@ func (a *app) candidates(f importFlags) ([]importer.Candidate, []string, int, []
 	if user != nil {
 		notes = append(notes, user.Problems...)
 	}
-	lines := 0
-	for _, l := range k.Skipped {
-		lines += len(l)
-	}
-	return importer.FromKnownHosts(k, user, home), notes, lines, defaults, nil
+	return importer.FromKnownHosts(k, user, home), notes, k.SkippedLines(), user, nil
 }
 
 func samePath(a, b string) bool {
@@ -214,12 +209,15 @@ func (a *app) importCmd(args []string) error {
 }
 
 func (a *app) runImport(f importFlags) error {
-	cands, notes, lines, defaults, err := a.candidates(f)
+	cands, notes, lines, user, err := a.candidates(f)
 	if err != nil {
 		return errors.New("import: " + importer.Printable(err.Error()))
 	}
-	f.opts.Defaults = defaults
+	f.opts.UserConfig = user
 	items := importer.Plan(a.s, cands, f.opts)
+	if n := importer.Verify(a.s, items); n > 0 {
+		notes = append(notes, fmt.Sprintf("%d not checked with ssh -G (no ssh, or a Match exec it would run)", n))
+	}
 	summary := map[string]int{}
 	if lines > 0 {
 		summary["skipped-lines"] = lines

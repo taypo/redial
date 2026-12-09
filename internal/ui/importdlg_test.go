@@ -198,16 +198,22 @@ func TestImportPickerClaimsTickedOnly(t *testing.T) {
 	if d.items[1].Action != "duplicate" {
 		t.Fatalf("%+v", d.items[1])
 	}
-	// Unticking db1 frees the address: db2, ticked from the start, is
-	// now the one imported.
+	// ctrl+a clears every row shown, the duplicate too.
 	m.Update(ctrlA)
+	if len(d.chosen()) != 0 {
+		t.Fatalf("ctrl+a left %d chosen", len(d.chosen()))
+	}
+	// With db1 unticked, db2 can take the address.
+	press(m, "down")
+	m.Update(space)
 	if d.items[1].Action != "add" || len(d.chosen()) != 1 || d.chosen()[0].Name != "db2" {
 		t.Fatalf("db2: %s, chosen %d", d.items[1].Action, len(d.chosen()))
 	}
-	// Ticking db1 again takes the address back.
+	// Ticking db1 as well takes it back: db1 comes first.
+	press(m, "up")
 	m.Update(space)
 	if d.items[1].Action != "duplicate" || d.chosen()[0].Name != "db1" {
-		t.Fatalf("db1 ticked again: %s", d.items[1].Action)
+		t.Fatalf("db1 ticked: %s", d.items[1].Action)
 	}
 }
 

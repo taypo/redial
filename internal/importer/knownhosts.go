@@ -137,6 +137,17 @@ func validHost(h string) bool {
 	return true
 }
 
+// SkippedLines is the number of lines that gave no host, each counted once.
+func (k *KnownHosts) SkippedLines() int {
+	lines := map[int]bool{}
+	for _, l := range k.Skipped {
+		for _, n := range l {
+			lines[n] = true
+		}
+	}
+	return len(lines)
+}
+
 // SkipSummary describes the skipped lines, e.g. "3 hashed (lines 4, 7, 9)".
 func (k *KnownHosts) SkipSummary() []string {
 	reasons := make([]string, 0, len(k.Skipped))

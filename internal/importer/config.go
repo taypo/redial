@@ -4,6 +4,7 @@
 package importer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -70,19 +71,22 @@ type Config struct {
 	home     string
 	userConf bool   // ~/.ssh/config: its files must pass ssh's permission check
 	skip     string // canonical path of a file whose names are not offered
+	// matchExec is set when a Match block runs a command (exec): ssh -G
+	// would run it, so the config is not probed with ssh.
+	matchExec bool
 }
 
 // Names returns the concrete host names, first occurrence of each, in file
 // order. A pattern (with * or ?) or a negation is not a name.
 func (c *Config) Names() []Name {
-	if c.skip == "" {
-		return c.names
-	}
 	var out []Name
+	seen := map[string]bool{}
 	for _, n := range c.names {
-		if n.file != c.skip {
-			out = append(out, n)
+		if (c.skip != "" && n.file == c.skip) || seen[n.Name] {
+			continue
 		}
+		seen[n.Name] = true
+		out = append(out, n)
 	}
 	return out
 }
@@ -131,6 +135,12 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 	r.open[canon] = true
 	defer delete(r.open, canon)
 
+	// ssh -G runs a Match exec. Where the raw text holds exec at all, or
+	// a carriage return that ssh may split differently, the config is not
+	// shown to ssh.
+	if bytes.ContainsRune(data, '\r') || bytes.Contains(bytes.ToLower(data), []byte("exec")) {
+		r.c.matchExec = true
+	}
 	f := sshconfig.Parse(data)
 	n := 0
 	at := func() string { return fmt.Sprintf("%s:%d", tilde(path, r.c.home), n) }
@@ -172,9 +182,11 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 			}
 			conds = append(append([][]string{}, outer...), pats)
 			for _, p := range pats {
-				if strings.ContainsAny(p, "*?!") || r.c.byName[p] {
+				if strings.ContainsAny(p, "*?!") {
 					continue
 				}
+				// Every occurrence is kept: Names drops the skipped file's
+				// before it takes the first of each name.
 				r.c.byName[p] = true
 				r.c.names = append(r.c.names, Name{Name: p, From: at(), file: canon})
 			}
@@ -183,6 +195,9 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 		} else {
 			inMatch = true
 			matchHosts = hostCriteria(b.Header.Value)
+			if hasExec(b.Header.Value) {
+				r.c.matchExec = true
+			}
 		}
 		for _, l := range b.Body {
 			line(l, conds, inMatch, block)
@@ -213,6 +228,17 @@ func hostCriteria(v string) []hostCriterion {
 		i++ // the criterion's argument
 	}
 	return out
+}
+
+// hasExec reports an exec criterion on a Match line.
+func hasExec(v string) bool {
+	args, _, _ := sshconfig.Args(v)
+	for _, a := range args {
+		if strings.EqualFold(strings.TrimPrefix(a, "!"), "exec") {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *reader) include(value string, conds [][]string, inMatch bool, depth int, at string) {
@@ -336,8 +362,7 @@ var slots = map[string]string{
 	"tisauthentication":               "kbdinteractiveauthentication",
 	"dsaauthentication":               "pubkeyauthentication",
 	"identityfile2":                   "identityfile",
-	"userknownhostsfile2":             "userknownhostsfile",
-	"globalknownhostsfile2":           "globalknownhostsfile",
+	"smartcarddevice":                 "pkcs11provider",
 }
 
 // slot is the setting a keyword sets.
@@ -356,6 +381,12 @@ var commandKeys = map[string]bool{
 	"pkcs11provider": true, "securitykeyprovider": true, "xauthlocation": true,
 }
 
+// runsProgram reports a keyword that runs a program or loads a library,
+// under any of its names.
+func runsProgram(key string) bool {
+	return commandKeys[strings.ToLower(key)] || commandKeys[slot(key)]
+}
+
 // resolved is what ssh takes from a config for one name.
 type resolved struct {
 	opts []Option // to carry
@@ -364,8 +395,9 @@ type resolved struct {
 	// folder default for the same setting has to be overruled with them.
 	deferred     []Option
 	matchSkipped bool // a Match block may apply but was not evaluated
-	// conflict says why the settings cannot be passed on as they are.
-	conflict string
+	// sendEnvDoubt says the variables sent may change; the check with
+	// ssh -G decides.
+	sendEnvDoubt string
 }
 
 // resolve returns what ssh takes from this config for name: walking the
@@ -402,7 +434,8 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 			}
 			seen[k] = true
 			if k == "hostname" {
-				hostName = expandHostName(unquote(e.value), name)
+				// As ssh matches it: tokens expanded, %% one %.
+				hostName = strings.ReplaceAll(expandHostName(unquote(e.value), name), "%%", "%")
 			}
 		}
 		hits = append(hits, e)
@@ -414,7 +447,7 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 	}
 	sendWhole := false
 	if skipGlobal {
-		sendWhole, r.conflict = sendEnvPlan(hits)
+		sendWhole, r.sendEnvDoubt = sendEnvPlan(hits)
 	}
 	for _, e := range hits {
 		k := slot(e.key)
@@ -465,7 +498,7 @@ func sendEnvPlan(hits []entry) (whole bool, conflict string) {
 	if sameSet(sendEnv(append(append([]string{}, all...), global...)), want) {
 		return true, ""
 	}
-	return false, "its SendEnv and the one for every host cannot be passed on in an order that sends the same variables"
+	return false, "its SendEnv and the one for every host may not be passed on in an order that sends the same variables"
 }
 
 // sendEnv applies SendEnv values in order, as ssh does: a value adds a

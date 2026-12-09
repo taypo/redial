@@ -141,7 +141,9 @@ skipped and counted. A host is skipped, never overwritten, when its name is
 taken (`--rename` picks `name-2`) or a redial host already reaches its
 address (`--include-duplicates`). Hosts from another file that run a program
 or load a library (`ProxyCommand`, `LocalCommand`, `PKCS11Provider`...) need
-`--allow-commands`. Running the same import again adds nothing. `--json`
+`--allow-commands`. Each host is checked with `ssh -G` before and after:
+one that would connect differently is skipped, naming the settings that
+change. Running the same import again adds nothing. `--json`
 prints the plan; the exit status is 2 when a host or a line of the file was
 skipped for a reason other than being there already.
 `i` in the TUI does the same with a list to tick.

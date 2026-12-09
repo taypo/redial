@@ -14,6 +14,7 @@ import (
 
 	"github.com/taypo/redial/internal/config"
 	"github.com/taypo/redial/internal/gitsync"
+	"github.com/taypo/redial/internal/importer"
 	"github.com/taypo/redial/internal/legacy"
 	"github.com/taypo/redial/internal/paths"
 	"github.com/taypo/redial/internal/session"
@@ -45,20 +46,24 @@ func main() {
 		var ee *exitError
 		if errors.As(err, &ee) {
 			if ee.msg != "" {
-				fmt.Fprintln(os.Stderr, "redial:", ee.msg)
+				fmt.Fprintln(os.Stderr, "redial:", importer.PrintableLines(ee.msg))
 			}
 			os.Exit(ee.code)
 		}
-		fmt.Fprintln(os.Stderr, "redial:", err)
+		fmt.Fprintln(os.Stderr, "redial:", importer.PrintableLines(err.Error()))
 		os.Exit(1)
 	}
 }
 
-// loadSessions reads the sessions file and the read-only ~/.ssh/config hosts.
-func loadSessions() (*session.Sessions, error) {
+// loadSessions reads the sessions file and, with external, the read-only
+// ~/.ssh/config hosts.
+func loadSessions(external bool) (*session.Sessions, error) {
 	s, err := session.Load(paths.Sessions())
 	if err != nil {
 		return nil, err
+	}
+	if !external {
+		return s, nil
 	}
 	var ext []session.External
 	for _, h := range userhosts.Load(paths.UserSSHConfig(), paths.Home(), paths.Sessions()) {
@@ -112,7 +117,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		a.sync = r
 		a.pull()
 	}
-	s, err := loadSessions()
+	// An address-only import has no use for ~/.ssh/config.
+	s, err := loadSessions(!imp.noSSHConfig)
 	if err != nil {
 		return err
 	}

@@ -95,6 +95,9 @@ func (r *reader) include(l sshconfig.Line, depth int) {
 			continue
 		}
 		for _, m := range matches {
+			if hidden(pattern, m) {
+				continue
+			}
 			r.read(m, depth+1)
 		}
 	}
@@ -102,6 +105,23 @@ func (r *reader) include(l sshconfig.Line, depth int) {
 
 // expand resolves ~ and makes a relative path relative to ~/.ssh, as ssh does
 // for the user config.
+// hidden reports a match with a part that starts with a dot where the
+// pattern's part does not: ssh's glob(3) does not let a wildcard match a
+// leading dot.
+func hidden(pattern, match string) bool {
+	pp := strings.Split(filepath.Clean(pattern), "/")
+	mp := strings.Split(filepath.Clean(match), "/")
+	if len(pp) != len(mp) {
+		return false
+	}
+	for i := range mp {
+		if strings.HasPrefix(mp[i], ".") && !strings.HasPrefix(pp[i], ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *reader) expand(p string) string {
 	if p == "~" {
 		return r.home
