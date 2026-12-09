@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -21,8 +22,23 @@ import (
 	"github.com/taypo/redial/internal/userhosts"
 )
 
-// version is set at build time by goreleaser.
+// version is set at build time by goreleaser (-X needs a constant here);
+// go install leaves it to the module version in the build info.
 var version = "dev"
+
+func init() { version = buildVersion(version, debug.ReadBuildInfo) }
+
+// buildVersion returns v, or when v is "dev" the module version Go
+// recorded (v1.2.3 for go install ...@v1.2.3), without the v.
+func buildVersion(v string, info func() (*debug.BuildInfo, bool)) string {
+	if v != "dev" {
+		return v
+	}
+	if bi, ok := info(); ok && strings.HasPrefix(bi.Main.Version, "v") {
+		return strings.TrimPrefix(bi.Main.Version, "v")
+	}
+	return v
+}
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
