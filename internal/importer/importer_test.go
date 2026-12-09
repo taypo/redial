@@ -693,9 +693,18 @@ func TestUnknownOptions(t *testing.T) {
 	if want := []string{"a add", "b invalid", "c add"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("%q", got)
 	}
-	// IgnoreUnknown is written first, so ssh reads it before the option.
-	if got := options(byName(FromConfig(c, true, c), "a")); !reflect.DeepEqual(got, []string{"HostName a", "IgnoreUnknown UseKeychain,Bogus*", "UseKeychain yes"}) {
-		t.Errorf("a: %q", got)
+	// UseKeychain is Apple's: where this ssh knows it, it is kept, after
+	// IgnoreUnknown so ssh reads that first; elsewhere it is left out, as
+	// the source ignores it.
+	a := byName(FromConfig(c, true, c), "a")
+	want := []string{"HostName a", "IgnoreUnknown UseKeychain,Bogus*"}
+	if sshKnows("usekeychain") {
+		want = append(want, "UseKeychain yes")
+	} else if !strings.Contains(strings.Join(a.Warnings, " "), "UseKeychain left out") {
+		t.Errorf("no warning: %q", a.Warnings)
+	}
+	if got := options(a); !reflect.DeepEqual(got, want) {
+		t.Errorf("a: %q, want %q", got, want)
 	}
 }
 
