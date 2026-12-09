@@ -18,7 +18,9 @@ func sandbox(t *testing.T) (remote string) {
 	}
 	tmp := t.TempDir()
 	global := filepath.Join(tmp, "gitconfig")
-	if err := os.WriteFile(global, []byte("[init]\n\tdefaultBranch = main\n"), 0o600); err != nil {
+	// No identity, like a fresh machine or a CI runner: redial must commit
+	// and rebase without one.
+	if err := os.WriteFile(global, []byte("[init]\n\tdefaultBranch = main\n[user]\n\tname =\n\temail =\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", tmp)
@@ -285,6 +287,54 @@ func TestSyncRebasesIndependentChanges(t *testing.T) {
 	}
 	if got := a.read(t); got != want {
 		t.Errorf("a has %q", got)
+	}
+}
+
+func TestSyncKeepsConfiguredIdentity(t *testing.T) {
+	remote := sandbox(t)
+	a := newMachine(t, hostA)
+	if _, err := Init(remote, a.clone, a.sessions, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{{"user.name", "Alice"}, {"user.email", "alice@example.com"}} {
+		if out, err := exec.Command("git", "-C", a.clone, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	a.write(t, hostA+"\nHost c\n    HostName 3\n")
+	if _, err := a.repo(t).Sync("edit"); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := exec.Command("git", "-C", a.clone, "log", "-1", "--format=%an <%ae>").Output()
+	if got := strings.TrimSpace(string(out)); got != "Alice <alice@example.com>" {
+		t.Errorf("author %q", got)
+	}
+}
+
+func TestInitRefusesUnreadableSessions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	remote := sandbox(t)
+	a := newMachine(t, hostA)
+	if _, err := Init(remote, a.clone, a.sessions, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	b := newMachine(t, "Host only-here\n    HostName 9\n")
+	if err := os.Chmod(b.sessions, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(b.sessions, 0o600)
+	if _, err := Init(remote, b.clone, b.sessions, nil, nil); err == nil {
+		t.Fatal("init went on with an unreadable sessions file")
+	}
+	fi, err := os.Lstat(b.sessions)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("sessions was replaced: %v %v", fi, err)
+	}
+	os.Chmod(b.sessions, 0o600)
+	if got := b.read(t); got != "Host only-here\n    HostName 9\n" {
+		t.Errorf("sessions now %q", got)
 	}
 }
 

@@ -486,6 +486,25 @@ func (s *Sessions) folderBlocks(path string) []*sshconfig.Block {
 	return out
 }
 
+// blocksOf returns the Host blocks of a host, or of every host under a
+// folder, in file order. A duplicate name is not in the tree (ssh uses the
+// first block), but it goes with its host: left behind, it would come back
+// after a removal or keep the old folder after a rename.
+func (s *Sessions) blocksOf(n *Node) []*sshconfig.Block {
+	path := n.Path()
+	var out []*sshconfig.Block
+	for _, b := range s.File.Hosts() {
+		name, ok := b.Name()
+		if !ok || !treeName(name) {
+			continue
+		}
+		if n.IsFolder() && strings.HasPrefix(name, path+"/") || !n.IsFolder() && name == path {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // treeName reports whether an existing Host name can be placed in the tree.
 // It is looser than ValidateName: a file written by redial 0.x may hold
 // names with characters new names cannot have, and they are still shown.
@@ -602,8 +621,8 @@ func (s *Sessions) Remove(n *Node) error {
 	if err := s.writable(n, true); err != nil {
 		return err
 	}
-	for _, h := range n.Hosts() {
-		s.File.Remove(h.Block)
+	for _, b := range s.blocksOf(n) {
+		s.File.Remove(b)
 	}
 	if n.IsFolder() {
 		for _, b := range s.folderBlocks(n.Path()) {
@@ -652,8 +671,9 @@ func (s *Sessions) RenameFolder(n *Node, path string) (*Node, error) {
 			b.Rename(path + strings.TrimPrefix(p[0], old))
 		}
 	}
-	for _, h := range n.Hosts() {
-		h.Block.Rename(path + strings.TrimPrefix(h.Path(), old))
+	for _, b := range s.blocksOf(n) {
+		name, _ := b.Name()
+		b.Rename(path + strings.TrimPrefix(name, old))
 	}
 	for i, p := range s.emptyFolders {
 		if p == old || strings.HasPrefix(p, old+"/") {

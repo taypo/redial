@@ -26,21 +26,43 @@ python3 -m http.server "$port" --bind 127.0.0.1 --directory "$tmp/www" >/dev/nul
 server=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fs "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.3; done
 
-# A fake redial 0.x: its python records how it was called.
-mkdir -p "$tmp/pip" "$tmp/py"
-cat > "$tmp/py/python3" <<PY
-#!/bin/sh
-echo "\$@" > "$tmp/pip-called"
-rm -f "$tmp/pip/redial"
-PY
-chmod +x "$tmp/py/python3"
-cat > "$tmp/pip/redial" <<PY
-#!$tmp/py/python3
-# -*- coding: utf-8 -*-
-import sys
-from redial.__main__ import main
-PY
-chmod +x "$tmp/pip/redial"
+# fake_python DIR VERSION FILE...: a python3 in DIR whose pip has redial
+# VERSION with FILEs (relative to $tmp/lib); any other call is written to
+# DIR/called.
+mkdir -p "$tmp/lib"
+fake_python() {
+	d=$1 v=$2
+	shift 2
+	mkdir -p "$d"
+	{
+		# shellcheck disable=SC2016 # $3 and $@ belong to the fake
+		printf '#!/bin/sh\nif [ "$3" = show ]; then\n'
+		printf 'printf "Version: %s\\nLocation: %s\\nFiles:\\n"\n' "$v" "$tmp/lib"
+		for f in "$@"; do printf 'echo "  %s"\n' "$f"; done
+		# shellcheck disable=SC2016
+		printf 'exit 0\nfi\necho "$@" > "%s/called"\n' "$d"
+	} >"$d/python3"
+	chmod +x "$d/python3"
+}
+# launcher DIR PYTHON: a pip 0.x launcher for redial in DIR.
+launcher() {
+	mkdir -p "$1"
+	printf '#!%s\n# -*- coding: utf-8 -*-\nimport sys\nfrom redial.__main__ import main\n' "$2" >"$1/redial"
+	chmod +x "$1/redial"
+}
+
+# redial 0.9 from pip: removed.
+fake_python "$tmp/py" 0.9 ../pip/redial
+launcher "$tmp/pip" "$tmp/py/python3"
+# A 0.x launcher left where pip now has 1.0: kept, removing would take 1.0.
+fake_python "$tmp/newpy" 1.0.0 ../stale/redial
+launcher "$tmp/stale" "$tmp/newpy/python3"
+# pip's /bin/sh launcher for a Python path with a space: removed.
+fake_python "$tmp/my venv" 0.9 ../space/redial
+mkdir -p "$tmp/space"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n'"'''"'exec'"'"' "%s" "$0" "$@"\n'"' '''"'\nimport sys\nfrom redial.__main__ import main\n' "$tmp/my venv/python3" >"$tmp/space/redial"
+chmod +x "$tmp/space/redial"
 
 # The install sees only the fake pip directory and a directory of links to
 # the tools it needs, never the caller's PATH, the system bin directories or
@@ -51,7 +73,7 @@ for t in sh curl tar gzip uname mktemp rm awk sha256sum shasum perl head grep mk
 	p=$(command -v "$t" 2>/dev/null) || continue
 	case $p in /*) ln -s "$p" "$tmp/tools/$t" ;; esac
 done
-sandbox_path="$tmp/pip:$tmp/tools"
+sandbox_path="$tmp/pip:$tmp/stale:$tmp/space:$tmp/tools"
 # Run it under dash when there is one: it is Ubuntu's sh and the strictest
 # about set -u, so an unset variable fails here and not on a user's machine.
 runner=$(command -v dash 2>/dev/null || command -v sh)
@@ -59,7 +81,20 @@ env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_
 	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh"
 
 "$tmp/bin/redial" --version | grep -q '^redial ' || { echo "FAIL: installed binary does not run"; exit 1; }
-grep -q -- '-m pip uninstall -y redial' "$tmp/pip-called" || { echo "FAIL: pip version not removed"; exit 1; }
+grep -q -- '-m pip uninstall -y redial' "$tmp/py/called" || { echo "FAIL: pip 0.9 not removed"; exit 1; }
+grep -q -- '-m pip uninstall -y redial' "$tmp/my venv/called" || { echo "FAIL: pip 0.9 behind a /bin/sh launcher not removed"; exit 1; }
+[ ! -e "$tmp/newpy/called" ] || { echo "FAIL: uninstalled through a stale 0.x launcher where pip has 1.0"; exit 1; }
+
+# A pip-installed redial 1.x at the destination is left to pip.
+fake_python "$tmp/py1" 1.0.0 ../bin3/redial
+mkdir -p "$tmp/bin3"
+echo pip-owned >"$tmp/bin3/redial"
+if env -i PATH="$tmp/py1:$tmp/tools" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/bin3" \
+	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" 2>/dev/null; then
+	echo "FAIL: replaced a pip-installed redial 1.x"
+	exit 1
+fi
+[ "$(cat "$tmp/bin3/redial")" = pip-owned ] || { echo "FAIL: pip-installed redial 1.x was overwritten"; exit 1; }
 
 # A bad checksum must stop the install.
 echo "0000  redial_0.0.0-test_${os}_${arch}.tar.gz" > "$tmp/www/$tag/checksums.txt"

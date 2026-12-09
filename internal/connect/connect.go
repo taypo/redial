@@ -296,6 +296,7 @@ func shellQuote(s string) string {
 // and pasting.
 func (t Target) Portable() Command {
 	var host, user string
+	var hostOpt, userOpt []string // the same as -o, for a destination with %-tokens
 	seen := map[string]bool{}
 	words := func(v string) []string {
 		if a, _, ok := sshconfig.Args(v); ok {
@@ -352,8 +353,10 @@ func (t Target) Portable() Command {
 		switch k {
 		case "hostname":
 			host = first
+			hostOpt = []string{"-o", o.Key + "=" + o.Value}
 		case "user":
 			user = first
+			userOpt = []string{"-o", o.Key + "=" + o.Value}
 		case "port":
 			args = append(args, "-p", first)
 		case "proxyjump":
@@ -385,6 +388,9 @@ func (t Target) Portable() Command {
 		}
 	}
 	if tokenDest {
+		// The alias stays the destination for the tokens, so a plain
+		// HostName or User goes in as an option.
+		args = append(append(args, hostOpt...), userOpt...)
 		return Command{Args: append(args, "--", t.destination())}
 	}
 	if host == "" {

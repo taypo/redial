@@ -44,7 +44,12 @@ nfpms:
     description: Terminal SSH connection manager with folders, search and sync.
     license: GPL-3.0-or-later
     formats: [deb, rpm, apk]
+    # redial runs the system ssh.
+    dependencies: [openssh-client]
     recommends: [mc]
+    overrides:
+      rpm:
+        dependencies: [openssh-clients]
     section: net
     contents:
       - src: completions/redial.bash

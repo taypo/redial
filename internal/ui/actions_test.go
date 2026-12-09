@@ -359,7 +359,9 @@ func TestLegacyAskedOnce(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
 	py := filepath.Join(dir, "python3")
-	os.WriteFile(py, []byte("#!/bin/sh\necho \"$@\" > "+log+"\n"), 0o755)
+	// A python whose pip has redial 0.9 with dir/redial among its files.
+	os.WriteFile(py, []byte("#!/bin/sh\nif [ \"$3\" = show ]; then printf 'Version: 0.9\\nLocation: "+dir+"/lib\\nFiles:\\n  ../redial\\n'; exit 0; fi\necho \"$@\" > "+log+"\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "redial"), []byte("#!"+py+"\nfrom redial.__main__ import main\n"), 0o755)
 	old := []legacy.Install{{Script: filepath.Join(dir, "redial"), Python: []string{py}}}
 
 	p := filepath.Join(dir, "sessions")
@@ -843,5 +845,24 @@ func TestFailedRenameRestoresFolderState(t *testing.T) {
 	}
 	if got := strings.Join(m.s.EmptyFolders(), ","); got != "work/empty" {
 		t.Errorf("empty folders kept the failed rename: %s", got)
+	}
+}
+
+func TestFormKeepsOrderOfRepeatedOption(t *testing.T) {
+	m := modelWith(t, "Host h\n\tHostName 192.0.2.1\n\tForwardX11 no # direct\n\tForwardX11 yes\n", state.State{Selected: "h"})
+	f := newHostForm(m.s.Find("h"), "")
+	f.inputs[f.index("HostName")].SetValue("192.0.2.2")
+	dirs, err := f.directives()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var x11 []string
+	for _, d := range dirs {
+		if strings.EqualFold(d.Key, "ForwardX11") {
+			x11 = append(x11, d.Value)
+		}
+	}
+	if len(x11) != 2 || !strings.HasPrefix(x11[0], "no") || x11[1] != "yes" {
+		t.Fatalf("ForwardX11 values %q: the first must stay first", x11)
 	}
 }

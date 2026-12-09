@@ -430,12 +430,19 @@ func TestPortableTrickyValues(t *testing.T) {
 	if _, err := exec.LookPath("ssh"); err != nil {
 		t.Skip("no ssh")
 	}
-	tg := Target{Name: "web", Options: []sshconfig.DirectiveKV{
-		{Key: "HostName", Value: "%h.example.com"},
-		{Key: "IdentityFile", Value: "none"},
-		{Key: "ForwardAgent", Value: "yes"},
-		{Key: "ForwardAgent", Value: "/tmp/agent.sock"},
-	}}
+	targets := []Target{
+		{Name: "web", Options: []sshconfig.DirectiveKV{
+			{Key: "HostName", Value: "%h.example.com"},
+			{Key: "User", Value: "deploy"},
+			{Key: "IdentityFile", Value: "none"},
+			{Key: "ForwardAgent", Value: "yes"},
+			{Key: "ForwardAgent", Value: "/tmp/agent.sock"},
+		}},
+		{Name: "db", Options: []sshconfig.DirectiveKV{
+			{Key: "User", Value: "%u-admin"},
+			{Key: "HostName", Value: "192.0.2.5"},
+		}},
+	}
 	g := func(args []string) string {
 		out, err := exec.Command("ssh", append([]string{"-G", "-F", "/dev/null"}, args[1:]...)...).CombinedOutput()
 		if err != nil {
@@ -443,7 +450,7 @@ func TestPortableTrickyValues(t *testing.T) {
 		}
 		var keep []string
 		for _, l := range strings.Split(string(out), "\n") {
-			for _, p := range []string{"hostname ", "identityfile ", "forwardagent "} {
+			for _, p := range []string{"hostname ", "user ", "identityfile ", "forwardagent "} {
 				if strings.HasPrefix(l, p) {
 					keep = append(keep, l)
 				}
@@ -451,8 +458,10 @@ func TestPortableTrickyValues(t *testing.T) {
 		}
 		return strings.Join(keep, "\n")
 	}
-	if a, b := g(tg.SSH().Args), g(tg.Portable().Args); a != b {
-		t.Errorf("redial:\n%s\nportable:\n%s\n(%s)", a, b, tg.Portable())
+	for _, tg := range targets {
+		if a, b := g(tg.SSH().Args), g(tg.Portable().Args); a != b {
+			t.Errorf("%s: redial:\n%s\nportable:\n%s\n(%s)", tg.Name, a, b, tg.Portable())
+		}
 	}
 }
 

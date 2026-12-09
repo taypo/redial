@@ -576,3 +576,33 @@ func TestExistingIncludeDoesNotBlockEdits(t *testing.T) {
 		t.Error("new Include accepted")
 	}
 }
+
+func TestDuplicateNamesGoWithTheirHost(t *testing.T) {
+	const dup = "Host work/api\n\tHostName 192.0.2.1\n\nHost work/db\n\tHostName 192.0.2.2\n\nHost work/api\n\tHostName 192.0.2.9\n\nHost top\n\tHostName 192.0.2.3\n"
+	s := load(t, dup)
+	if err := s.Remove(s.Find("work/api")); err != nil {
+		t.Fatal(err)
+	}
+	if s.Find("work/api") != nil {
+		t.Fatal("the duplicate came back after removing work/api")
+	}
+
+	s = load(t, dup)
+	if _, err := s.RenameFolder(s.Find("work"), "prod"); err != nil {
+		t.Fatal(err)
+	}
+	if s.Find("work") != nil {
+		t.Fatalf("work is still there:\n%s", tree(s))
+	}
+	if n := strings.Count(saved(t, s), "Host prod/api\n"); n != 2 {
+		t.Fatalf("%d prod/api blocks:\n%s", n, saved(t, s))
+	}
+
+	s = load(t, dup)
+	if err := s.Remove(s.Find("work")); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved(t, s); got != "Host top\n\tHostName 192.0.2.3\n" {
+		t.Fatalf("left:\n%s", got)
+	}
+}

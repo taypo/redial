@@ -247,10 +247,16 @@ func (f *hostForm) fill(dirs []sshconfig.DirectiveKV) {
 	}
 	var other []string
 	var otherDirs []sshconfig.DirectiveKV
-	used := map[int]bool{}
+	// used: the field holds its key's first value. spilled: an earlier
+	// value of the key went to the other box, so later ones go there too;
+	// the box is saved after the fields, and ssh takes the first value.
+	used, spilled := map[int]bool{}, map[int]bool{}
 	for _, d := range dirs {
 		i := f.index(d.Key)
 		switch {
+		case i >= 0 && spilled[i]:
+			other = append(other, d.Key+" "+d.Value)
+			otherDirs = append(otherDirs, d)
 		case i >= 0 && f.fields[i].multi:
 			f.original[i] = append(f.original[i], d.Value)
 			f.inputs[i].SetValue(strings.Join(f.original[i], ", "))
@@ -269,6 +275,9 @@ func (f *hostForm) fill(dirs []sshconfig.DirectiveKV) {
 			// Unknown key, a second IdentityFile, ForwardAgent with a socket path...
 			other = append(other, d.Key+" "+d.Value)
 			otherDirs = append(otherDirs, d)
+			if i >= 0 && !used[i] {
+				spilled[i] = true
+			}
 		}
 	}
 	f.other.SetValue(strings.Join(other, "\n"))

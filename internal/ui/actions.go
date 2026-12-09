@@ -416,6 +416,9 @@ func (m *Model) askLegacy(installs []legacy.Install) {
 					if i := strings.LastIndex(last, "\n"); i >= 0 {
 						last = last[i+1:]
 					}
+					if last == "" {
+						last = err.Error()
+					}
 					m.fail(fmt.Sprintf("Could not remove %s (%s). Run: %s", tildePath(in.Script), last, in.Command()))
 					return nil
 				}

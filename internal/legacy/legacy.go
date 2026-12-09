@@ -3,10 +3,14 @@
 package legacy
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -18,7 +22,9 @@ type Install struct {
 }
 
 // Find looks through the directories of pathEnv (a PATH value) for redial
-// scripts written by pip. self, the running executable, is skipped.
+// scripts written by pip for redial 0.x. self, the running executable, is
+// skipped, and so is a script pip does not list as a file of an installed
+// 0.x: removing that package could remove redial 1.0 from PyPI instead.
 func Find(pathEnv, self string) []Install {
 	selfInfo, _ := os.Stat(self)
 	seen := map[string]bool{}
@@ -38,7 +44,9 @@ func Find(pathEnv, self string) []Install {
 			continue
 		}
 		if py := pythonOf(real); py != nil {
-			out = append(out, Install{Script: p, Python: py})
+			if in := (Install{Script: p, Python: py}); in.owned() == nil {
+				out = append(out, in)
+			}
 		}
 	}
 	return out
@@ -58,6 +66,13 @@ func pythonOf(path string) []string {
 	if !bytes.HasPrefix(head, []byte("#!")) || !bytes.Contains(head, []byte("from redial")) {
 		return nil
 	}
+	if bytes.HasPrefix(head, []byte("#!/bin/sh\n")) {
+		// pip's launcher when the Python path has a space in it.
+		if m := trampoline.FindSubmatch(head); m != nil {
+			return []string{string(m[1])}
+		}
+		return nil
+	}
 	line, _, _ := bytes.Cut(head[2:], []byte("\n"))
 	fields := strings.Fields(string(line))
 	if len(fields) == 0 || !strings.Contains(strings.Join(fields, " "), "python") {
@@ -66,8 +81,58 @@ func pythonOf(path string) []string {
 	return fields
 }
 
-// Uninstall removes the package with the Python that installed it.
+var trampoline = regexp.MustCompile(`(?m)^'''exec' "([^"]+)" "\$0" "\$@"$`)
+
+// owned asks the script's Python whether pip has redial 0.x installed with
+// this script as one of its files.
+func (i Install) owned() error {
+	args := append(append([]string{}, i.Python[1:]...), "-m", "pip", "show", "-f", "redial")
+	out, err := exec.Command(i.Python[0], args...).Output()
+	if err != nil {
+		return fmt.Errorf("pip show redial: %w", err)
+	}
+	version, location, files := parseShow(out)
+	if !strings.HasPrefix(version, "0.") {
+		return fmt.Errorf("pip has redial %q, not 0.x", version)
+	}
+	script, err := os.Stat(i.Script)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		if fi, err := os.Stat(filepath.Join(location, f)); err == nil && os.SameFile(fi, script) {
+			return nil
+		}
+	}
+	return errors.New(i.Script + " is not a file of the pip-installed redial")
+}
+
+// parseShow reads the output of pip show -f.
+func parseShow(out []byte) (version, location string, files []string) {
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	inFiles := false
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case inFiles && strings.HasPrefix(line, " "):
+			files = append(files, strings.TrimSpace(line))
+		case strings.HasPrefix(line, "Version: "):
+			version = strings.TrimSpace(strings.TrimPrefix(line, "Version: "))
+		case strings.HasPrefix(line, "Location: "):
+			location = strings.TrimSpace(strings.TrimPrefix(line, "Location: "))
+		default:
+			inFiles = line == "Files:"
+		}
+	}
+	return version, location, files
+}
+
+// Uninstall checks again that the script belongs to redial 0.x, then
+// removes the package with the Python that installed it.
 func (i Install) Uninstall() ([]byte, error) {
+	if err := i.owned(); err != nil {
+		return nil, err
+	}
 	args := append(append([]string{}, i.Python[1:]...), "-m", "pip", "uninstall", "-y", "redial")
 	return exec.Command(i.Python[0], args...).CombinedOutput()
 }

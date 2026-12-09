@@ -26,7 +26,7 @@ JSON fields:
 | Field | Meaning |
 |---|---|
 | `name` | Full path, e.g. `work/azure/web-1`; for `~/.ssh/config` hosts, the alias |
-| `hostname`, `user`, `port` | For sessions hosts, effective values with folder defaults; for `ssh_config` hosts, only what their own `Host` block says. Omitted when unset |
+| `hostname`, `user`, `port` | For sessions hosts, effective values with folder defaults; for `ssh_config` hosts, only what their own `Host` block says. Omitted when unset. Values are as written in the file: quotes and a trailing `# comment` are kept |
 | `source` | `sessions` (editable) or `ssh_config` (read-only) |
 | `options` | Other ssh options, first value of each (names compare without case, as in ssh), keyed by name as first written |
 | `command` | A plain ssh command that reaches the host without redial (for `ssh_config` hosts, `ssh -- <alias>`) |

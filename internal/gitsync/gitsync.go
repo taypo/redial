@@ -321,9 +321,12 @@ func (r *Repo) syncLocked(msg string) (Result, error) {
 			before, _ := os.ReadFile(r.File())
 			// --no-autostash: everything of ours is committed, and the user's
 			// rebase.autoStash must not stash their other files under us.
-			if _, err := r.git("rebase", "--quiet", "--no-autostash", upstream); err != nil {
+			if _, err := r.git(append(r.identity(), "rebase", "--quiet", "--no-autostash", upstream)...); err != nil {
+				// Only unmerged paths make a conflict; anything else (a git
+				// that cannot run, a hook) is reported as it is.
+				unmerged, _ := r.git("diff", "--name-only", "--diff-filter=U")
 				_, _ = r.git("rebase", "--abort")
-				if r.rebasing() {
+				if r.rebasing() || strings.TrimSpace(unmerged) == "" {
 					return err
 				}
 				var ge *Error
@@ -386,16 +389,26 @@ func (r *Repo) commit(msg string) (bool, error) {
 	if _, err := r.git("add", "--", FileName); err != nil {
 		return false, err
 	}
-	args := []string{"commit", "--quiet", "--no-verify", "-m", "redial: " + msg, "--", FileName}
-	if out, _ := r.git("config", "user.email"); strings.TrimSpace(out) == "" {
-		// A fresh machine without a git identity can still sync.
-		host, _ := os.Hostname()
-		args = append([]string{"-c", "user.name=redial", "-c", "user.email=redial@" + host}, args...)
-	}
+	args := append(r.identity(), "commit", "--quiet", "--no-verify", "-m", "redial: "+msg, "--", FileName)
 	if _, err := r.git(args...); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// identity fills in what git config lacks of a committer identity, so a
+// fresh machine can still commit and rebase. A configured name or email is
+// kept.
+func (r *Repo) identity() []string {
+	var args []string
+	if out, _ := r.git("config", "user.name"); strings.TrimSpace(out) == "" {
+		args = append(args, "-c", "user.name=redial")
+	}
+	if out, _ := r.git("config", "user.email"); strings.TrimSpace(out) == "" {
+		host, _ := os.Hostname()
+		args = append(args, "-c", "user.email=redial@"+host)
+	}
+	return args
 }
 
 func (r *Repo) upstream() string {
@@ -507,6 +520,14 @@ func Init(url, dir, sessionsPath string, lock func() (func(), error), commit fun
 	}
 	local, localErr := readLocal(sessionsPath, r.File())
 	remote, remoteErr := os.ReadFile(r.File())
+	// Only a file that is not there may be treated as empty: one that
+	// cannot be read could be the only copy of someone's hosts.
+	if localErr != nil && !errors.Is(localErr, os.ErrNotExist) {
+		return fail(localErr)
+	}
+	if remoteErr != nil && !errors.Is(remoteErr, os.ErrNotExist) {
+		return fail(remoteErr)
+	}
 	switch {
 	case remoteErr != nil:
 		// Nothing in the repository yet: the local file becomes the first

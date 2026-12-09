@@ -61,10 +61,44 @@ fi
 [ "$got" = "$want" ] || die "checksum mismatch for $archive"
 
 tar -xzf "$tmp/$archive" -C "$tmp" redial
+# Nothing is removed or replaced before the new binary is known to run here
+# (macOS needs 13 or later).
+"$tmp/redial" version >/dev/null 2>&1 || die "the $os/$arch build of $tag does not run on this system"
+
+# pip_redial PYTHON...: the redial version that Python's pip has installed
+# ("" for none), with the files of that install in $tmp/pipfiles.
+pip_redial() {
+	"$@" -m pip show -f redial >"$tmp/pipshow" 2>/dev/null || : >"$tmp/pipshow"
+	loc=$(sed -n 's/^Location: //p' "$tmp/pipshow")
+	sed -n '/^Files:/,$p' "$tmp/pipshow" | sed '1d' | sed -n 's/^  *//p' |
+		while IFS= read -r rel; do printf '%s/%s\n' "$loc" "$rel"; done >"$tmp/pipfiles"
+	sed -n 's/^Version: //p' "$tmp/pipshow"
+}
+# pip_owns FILE: whether FILE is one of the files in $tmp/pipfiles.
+pip_owns() {
+	while IFS= read -r p; do
+		# shellcheck disable=SC3013 # -ef: dash, bash, busybox and BSD sh have it
+		[ "$p" -ef "$1" ] && return 0
+	done <"$tmp/pipfiles"
+	return 1
+}
+
+# A pip-installed redial 1.x at the destination is pip's to upgrade.
+if [ -e "$dir/redial" ] && command -v python3 >/dev/null 2>&1; then
+	v=$(pip_redial python3)
+	case "$v" in
+		'' | 0.*) ;;
+		*) if pip_owns "$dir/redial"; then
+			die "$dir/redial is redial $v from pip; upgrade it with: python3 -m pip install -U redial (or set REDIAL_INSTALL_DIR)"
+		fi ;;
+	esac
+fi
 
 # Remove redial 0.x, the Python version, before installing: pip may have put
 # its script at the very path the new binary goes to, and uninstalling it
-# afterwards would delete the new binary.
+# afterwards would delete the new binary. Only a script that pip lists as a
+# file of an installed 0.x is removed: a leftover one could belong to a
+# Python whose pip now has redial 1.x.
 if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 	oldifs=$IFS
 	IFS=:
@@ -72,18 +106,30 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 		IFS=$oldifs
 		f="$d/redial"
 		[ -f "$f" ] || continue
+		grep -q 'from redial' "$f" 2>/dev/null || continue
 		first=$(head -n 1 "$f" 2>/dev/null || true)
 		case "$first" in
-			'#!'*python*) ;;
+			'#!/bin/sh')
+				# pip's launcher for a Python path with a space in it.
+				py=$(sed -n "2s/^'''exec' \"\(.*\)\" \"\$0\" \"\$@\"\$/\1/p" "$f")
+				[ -n "$py" ] || continue
+				set -- "$py"
+				;;
+			'#!'*python*)
+				# "/usr/bin/env python3" is split on purpose.
+				# shellcheck disable=SC2086
+				set -- ${first#\#!}
+				;;
 			*) continue ;;
 		esac
-		grep -q 'from redial' "$f" 2>/dev/null || continue
-		py=${first#\#!}
+		case "$(pip_redial "$@")" in
+			0.*) ;;
+			*) continue ;;
+		esac
+		pip_owns "$f" || continue
 		say "removing redial 0.x (pip) at $f"
-		# $py may be "/usr/bin/env python3": split it on purpose.
-		# shellcheck disable=SC2086
-		if ! $py -m pip uninstall -y redial >/dev/null 2>&1; then
-			say "could not remove it; run: $py -m pip uninstall -y redial"
+		if ! "$@" -m pip uninstall -y redial >/dev/null 2>&1; then
+			say "could not remove it; run: $* -m pip uninstall -y redial"
 		fi
 	done
 	IFS=$oldifs
@@ -94,7 +140,8 @@ install -m 0755 "$tmp/redial" "$dir/redial" 2>/dev/null || {
 	cp "$tmp/redial" "$dir/redial"
 	chmod 0755 "$dir/redial"
 }
-say "installed $("$dir/redial" --version) to $dir/redial"
+v=$("$dir/redial" version 2>&1) || die "$dir/redial does not run: $v"
+say "installed $v to $dir/redial"
 
 case ":$PATH:" in
 	*":$dir:"*) ;;
@@ -103,5 +150,5 @@ esac
 case "${SHELL:-}" in
 	*/fish | fish) say "shell completion: add  redial completion fish | source  to ~/.config/fish/config.fish" ;;
 	*/bash | bash) say "shell completion: add  source <(redial completion bash)  to ~/.bashrc" ;;
-	*) say "shell completion: add  source <(redial completion zsh)  to ~/.zshrc (bash: completion bash in ~/.bashrc; fish: redial completion fish | source)" ;;
+	*) say "shell completion: add  source <(redial completion zsh)  to ~/.zshrc after compinit (bash: completion bash in ~/.bashrc; fish: redial completion fish | source)" ;;
 esac
