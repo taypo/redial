@@ -203,6 +203,9 @@ func newCopyForm(n *session.Node, user *importer.Config) *hostForm {
 		c := importer.ForName(user, n.Name)
 		dirs = c.Directives()
 		f.deferred = c.Deferred
+		if c.Conflict != "" {
+			f.err = "Check before saving: " + c.Conflict
+		}
 		// The form adds RequestTTY yes to a RemoteCommand that has none;
 		// keep what ssh used instead.
 		if c.Get("RemoteCommand") != "" && c.Get("RequestTTY") == "" {

@@ -229,17 +229,25 @@ func (d *importDialog) confirm(m *Model) {
 		d.err = "No host is ticked; space ticks one"
 		return
 	}
-	importer.Verify(m.s, items)
+	// Check with ssh what is ticked; a host turned down frees its name and
+	// address for one waiting behind it.
+	var ticked []importer.Candidate
+	for _, c := range d.cands {
+		if d.ticked[c.Name] {
+			ticked = append(ticked, c)
+		}
+	}
+	checked, unchecked := importer.PlanVerified(m.s, ticked, importer.Options{Into: d.folder.Value(), UserConfig: d.user})
 	var refused []string
-	var ok []importer.Item
-	for _, it := range items {
-		if it.Action == importer.Add {
-			ok = append(ok, it)
-		} else {
+	items = nil
+	for _, it := range checked {
+		switch it.Action {
+		case importer.Add:
+			items = append(items, it)
+		case importer.Invalid:
 			refused = append(refused, importer.Printable(it.Path)+": "+it.Reason)
 		}
 	}
-	items = ok
 	if len(items) == 0 {
 		d.err = "None can be imported as it connects now: " + strings.Join(refused, "; ")
 		return
@@ -255,6 +263,9 @@ func (d *importDialog) confirm(m *Model) {
 	}
 	for _, r := range refused {
 		msg = append(msg, "Skipped "+r)
+	}
+	if unchecked > 0 {
+		msg = append(msg, fmt.Sprintf("%s not checked with ssh -G (no ssh, or a config it could run something from).", plural(unchecked, "host")))
 	}
 	m.overlay = &confirmDialog{title: "Import", message: msg,
 		onYes: func(m *Model) error {

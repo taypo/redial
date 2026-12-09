@@ -112,7 +112,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if writes && cfgErr == nil {
 		r, err := openSync(cfg)
 		if err != nil {
-			fmt.Fprintln(stderr, "redial:", err)
+			fmt.Fprintln(stderr, "redial:", importer.PrintableLines(err.Error()))
 		}
 		a.sync = r
 		a.pull()

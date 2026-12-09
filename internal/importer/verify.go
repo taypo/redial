@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,39 +10,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/taypo/redial/internal/connect"
 	"github.com/taypo/redial/internal/session"
 	"github.com/taypo/redial/internal/sshconfig"
 )
-
-// knownKeys are ssh_config keywords (lowercase) of current OpenSSH. Others
-// are checked with the ssh on this machine.
-var knownKeys = map[string]bool{}
-
-func init() {
-	for _, k := range strings.Fields(`addkeystoagent addressfamily batchmode bindaddress bindinterface
-		canonicaldomains canonicalizefallbacklocal canonicalizehostname canonicalizemaxdots
-		canonicalizepermittedcnames casignaturealgorithms certificatefile channeltimeout checkhostip
-		ciphers clearallforwardings compression connectionattempts connecttimeout controlmaster
-		controlpath controlpersist dynamicforward enableescapecommandline enablesshkeysign escapechar
-		exitonforwardfailure fingerprinthash forkafterauthentication forwardagent forwardx11
-		forwardx11timeout forwardx11trusted gatewayports globalknownhostsfile gssapiauthentication
-		gssapidelegatecredentials hashknownhosts hostbasedacceptedalgorithms hostbasedauthentication
-		hostkeyalgorithms hostkeyalias hostname identitiesonly identityagent identityfile ignoreunknown
-		ipqos kbdinteractiveauthentication kbdinteractivedevices kexalgorithms knownhostscommand
-		localcommand localforward loglevel logverbose macs nohostauthenticationforlocalhost
-		numberofpasswordprompts obscurekeystroketiming passwordauthentication permitlocalcommand
-		permitremoteopen pkcs11provider port preferredauthentications proxycommand proxyjump
-		proxyusefdpass pubkeyacceptedalgorithms pubkeyauthentication rekeylimit remotecommand
-		remoteforward requesttty requiredrsasize revokedhostkeys securitykeyprovider sendenv
-		serveralivecountmax serveraliveinterval sessiontype setenv stdinnull streamlocalbindmask
-		streamlocalbindunlink stricthostkeychecking syslogfacility tag tcpkeepalive tunnel tunneldevice
-		updatehostkeys user userknownhostsfile verifyhostkeydns visualhostkey warnweakcrypto
-		xauthlocation`) {
-		knownKeys[k] = true
-	}
-}
 
 // sshKnows asks the ssh on this machine whether it knows key. Without ssh,
 // every key counts as known.
@@ -54,7 +28,9 @@ var sshKnows = func() func(key string) bool {
 		if v, ok := cache[key]; ok {
 			return v
 		}
-		out, err := exec.Command("ssh", "-G", "-F", "none", "-o", key+"=x", "redial-import-check").CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "ssh", "-G", "-F", "none", "-o", key+"=x", "redial-import-check").CombinedOutput()
 		known := err == nil || !strings.Contains(strings.ToLower(string(out)), "bad configuration option")
 		cache[key] = known
 		return known
@@ -81,7 +57,7 @@ func checkWithSSH(cands []Candidate) {
 		var kept []Option
 		for _, o := range c.Options {
 			k := strings.ToLower(o.Key)
-			if !knownKeys[k] && sshconfig.MatchList(pats, k) && !sshKnows(k) {
+			if sshconfig.MatchList(pats, k) && !sshKnows(k) {
 				c.Warnings = append(c.Warnings, o.Key+" left out: this ssh does not know it, and the source ignores it")
 				continue
 			}
@@ -130,7 +106,9 @@ var sshValidate = func(blocks [][]sshconfig.DirectiveKV) []string {
 		if cerr := f.Close(); werr != nil || cerr != nil {
 			return ""
 		}
-		msg, err := exec.Command("ssh", "-G", "-F", f.Name(), "redial-import-unrelated").CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		msg, err := exec.CommandContext(ctx, "ssh", "-G", "-F", f.Name(), "redial-import-unrelated").CombinedOutput()
 		if err == nil {
 			return ""
 		}
@@ -162,22 +140,28 @@ func sshError(msg []byte) string {
 
 // Verify has ssh -G show each host to be added as it connects before the
 // import and as it will after, and turns one that would connect
-// differently into an invalid item, naming the settings that change.
-// Settings the target folder gives a host that had none change on purpose
-// and are not compared. Hosts that cannot be shown that way (a Match exec
-// would run) are left as they are; their count is returned. Nothing stays
-// changed in s.
+// differently, or that ssh refuses once imported, into an invalid item
+// naming why. Settings the target folder gives a host that had none
+// change on purpose and are not compared. It returns the number of hosts
+// it could not check (no ssh, a config ssh -G could run something from,
+// or a source ssh refuses as it is). The changes are tried on a copy: s is
+// left as it was.
 func Verify(s *session.Sessions, items []Item) (unchecked int) {
-	if _, err := exec.LookPath("ssh"); err != nil {
-		for _, it := range items {
-			if it.Action == Add {
-				unchecked++
-			}
+	adds := 0
+	for _, it := range items {
+		if it.Action == Add {
+			adds++
 		}
-		return unchecked
 	}
-	if _, err := Apply(s, items); err != nil {
-		return 0 // the save reports it
+	if adds == 0 {
+		return 0
+	}
+	if _, err := exec.LookPath("ssh"); err != nil {
+		return adds
+	}
+	trial := s.Copy()
+	if _, err := Apply(trial, items); err != nil {
+		return adds // the save reports it
 	}
 	type job struct {
 		i      int
@@ -193,10 +177,9 @@ func Verify(s *session.Sessions, items []Item) (unchecked int) {
 			unchecked++
 			continue
 		}
-		args := connect.Target{Name: it.Path, Options: s.Options(s.FindHost(it.Path))}.SSH().Args[1:]
+		args := connect.Target{Name: it.Path, Options: trial.Options(trial.FindHost(it.Path))}.SSH().Args[1:]
 		jobs = append(jobs, job{i, it.probe, append([]string{"-F", it.afterConfig}, args...)})
 	}
-	s.Rollback()
 	var mu sync.Mutex
 	work := make(chan job)
 	var wg sync.WaitGroup
@@ -210,10 +193,13 @@ func Verify(s *session.Sessions, items []Item) (unchecked int) {
 				b, berr := sshG(j.after, it.folderOnly)
 				why := ""
 				switch {
-				case aerr != "":
-					// ssh cannot read it as it was; nothing to compare.
 				case berr != "":
 					why = "ssh refuses it as imported: " + berr
+				case aerr != "":
+					// ssh cannot read it as it was: nothing to compare.
+					mu.Lock()
+					unchecked++
+					mu.Unlock()
 				default:
 					if d := differing(a, b); len(d) > 0 {
 						why = "would connect differently (" + strings.Join(d, ", ") + ")"
@@ -235,12 +221,48 @@ func Verify(s *session.Sessions, items []Item) (unchecked int) {
 	return unchecked
 }
 
-// sshG returns what ssh -G says, setting by setting, without the lines
-// that name the host and those in skip; SendEnv is a set.
+// PlanVerified plans the import and checks the hosts to be added with
+// Verify. A host Verify turns down gives up the name and address it took,
+// so the plan is made again without it and the hosts that move up are
+// checked too.
+func PlanVerified(s *session.Sessions, cands []Candidate, o Options) ([]Item, int) {
+	cands = append([]Candidate(nil), cands...)
+	for {
+		items := Plan(s, cands, o)
+		unchecked := Verify(s, items)
+		again := false
+		for _, it := range items {
+			if it.Action != Invalid || it.Reason == "" {
+				continue
+			}
+			for i := range cands {
+				if cands[i].Name == it.Name && cands[i].Conflict == "" && cands[i].From == it.From {
+					cands[i].Conflict = it.Reason
+					again = true
+				}
+			}
+		}
+		if !again {
+			return items, unchecked
+		}
+	}
+}
+
+// sshG returns what ssh -G prints on stdout, setting by setting, without
+// the lines that name the host and those in skip; SendEnv is a set. A
+// failure comes back as ssh's message.
 func sshG(args, skip []string) (map[string][]string, string) {
-	out, err := exec.Command("ssh", append([]string{"-G"}, args...)...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ssh", append([]string{"-G"}, args...)...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, sshError(out)
+		if ctx.Err() != nil {
+			return nil, "ssh -G did not finish"
+		}
+		return nil, sshError([]byte(stderr.String()))
 	}
 	m := map[string][]string{}
 	for _, l := range strings.Split(string(out), "\n") {

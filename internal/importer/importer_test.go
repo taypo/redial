@@ -963,9 +963,9 @@ func TestVerifyCatchesWhatPlanCannot(t *testing.T) {
 	s := loadSessions(t, "")
 	items := Plan(s, FromConfig(c, false, nil), Options{Into: "imp"})
 	Verify(s, items)
-	if got := actions(items); !reflect.DeepEqual(got, []string{"imp/app add", "imp/good add"}) {
-		// ssh cannot read app as it was either: nothing to compare.
-		t.Logf("%q", got)
+	// ssh refuses app as imported: never reported as checked and fine.
+	if got := actions(items); !reflect.DeepEqual(got, []string{"imp/app invalid", "imp/good add"}) {
+		t.Fatalf("%q", got)
 	}
 	// A folder default the source does not set changes on purpose.
 	user := loadConfig(t, home, "Host app2\n    HostName 192.0.2.4\n")
@@ -994,5 +994,69 @@ func TestNoProbeWhereSSHMightRunSomething(t *testing.T) {
 		if cs := FromConfig(c, false, nil); len(cs) == 0 || cs[0].noProbe == "" {
 			t.Errorf("%q: probed", content)
 		}
+	}
+}
+
+func TestVerifyRound4(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh")
+	}
+	home := t.TempDir()
+
+	// The source gives app an identity from Host *; the folder adds its
+	// own in front of it after the import: that is a change.
+	user := loadConfig(t, home, "Host *\n    IdentityFile ~/.ssh/global\nHost app\n    HostName 192.0.2.1\n")
+	s := loadSessions(t, "Host team/*\n    IdentityFile ~/.ssh/folder\n")
+	items, _ := PlanVerified(s, FromConfig(user, true, user), Options{Into: "team", UserConfig: user})
+	if items[0].Action != Invalid || !strings.Contains(items[0].Reason, "identityfile") {
+		t.Errorf("identity: %s %s", items[0].Action, items[0].Reason)
+	}
+
+	// RequestTTY no on the folder changes what ssh prints on stderr, which
+	// is no setting.
+	user = loadConfig(t, home, "Host app\n    HostName 192.0.2.1\n")
+	s = loadSessions(t, "Host team/*\n    RequestTTY no\n")
+	items, _ = PlanVerified(s, FromConfig(user, true, user), Options{Into: "team", UserConfig: user})
+	if items[0].Action != Add {
+		t.Errorf("requesttty: %s %s", items[0].Action, items[0].Reason)
+	}
+
+	// primary is turned down by Verify; backup, a duplicate of it, moves up.
+	user = loadConfig(t, home, "Host *\n    SendEnv LANG FOO\nHost primary\n    HostName 192.0.2.9\n    SendEnv -LANG\nHost backup\n    HostName 192.0.2.9\n")
+	items, _ = PlanVerified(loadSessions(t, ""), FromConfig(user, true, user), Options{Into: "imp", UserConfig: user})
+	if got := actions(items); !reflect.DeepEqual(got, []string{"imp/primary invalid", "imp/backup add"}) {
+		t.Errorf("promotion: %q", got)
+	}
+}
+
+func TestNoProbeForIncludesSSHWouldReadOtherwise(t *testing.T) {
+	home := t.TempDir()
+	fifo := filepath.Join(home, ".ssh", "pipe.conf")
+	os.MkdirAll(filepath.Dir(fifo), 0o700)
+	syscall.Mkfifo(fifo, 0o600)
+	for _, content := range []string{"Include pipe.conf\nHost x\n", "Include conf.d/%h.conf\nHost x\n"} {
+		c := loadConfig(t, home, content)
+		if cs := FromConfig(c, true, c); cs[0].noProbe == "" {
+			t.Errorf("%q: probed", content)
+		}
+	}
+	// %n in a setting is shown as written by ssh -G but differs once
+	// imported: not checked that way.
+	c := loadConfig(t, home, "Host x\n    ControlPath /tmp/c-%n\n")
+	if cs := FromConfig(c, true, c); cs[0].noProbe == "" {
+		t.Error("%n probed")
+	}
+}
+
+func TestPortsAndRouteAsSSHReadsThem(t *testing.T) {
+	s := loadSessions(t, "Host old\n    HostName 192.0.2.1\n    Port 022\n")
+	if got := actions(Plan(s, []Candidate{cand("a", "HostName", "192.0.2.1", "Port", "ssh")}, Options{})); got[0] != "a duplicate" {
+		t.Errorf("ports: %q", got)
+	}
+	home := t.TempDir()
+	user := loadConfig(t, home, "Host *\n    ProxyJump bastion\nHost app\n    HostName 192.0.2.2\n")
+	items := Plan(loadSessions(t, ""), FromConfig(user, true, user), Options{Into: "imp", UserConfig: user})
+	if a := items[0].Address(); a != "192.0.2.2 via bastion" {
+		t.Errorf("address %q", a)
 	}
 }

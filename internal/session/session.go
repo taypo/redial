@@ -174,6 +174,15 @@ func (s *Sessions) Reload() error {
 	return nil
 }
 
+// Copy returns a detached copy of the sessions as they are in memory, for
+// trying changes out: nodes of s stay valid whatever is done to the copy.
+func (s *Sessions) Copy() *Sessions {
+	c := &Sessions{Path: s.Path, File: sshconfig.Parse(s.File.Bytes()), disk: s.disk, diskExists: s.diskExists,
+		emptyFolders: append([]string(nil), s.emptyFolders...), savedEmpty: append([]string(nil), s.savedEmpty...)}
+	c.rebuild()
+	return c
+}
+
 // Rollback drops unsaved changes by going back to the file as it was last
 // read or written, without reading it again: it works even when the file
 // cannot be read, so a change whose save failed never rides along with a

@@ -80,7 +80,7 @@ func parseImport(args []string) (importFlags, error) {
 			return f, errImportHelp
 		default:
 			if strings.HasPrefix(arg, "-") {
-				return f, fmt.Errorf("import: unknown option %s\n%s", arg, importUsage)
+				return f, fmt.Errorf("import: unknown option %s\n%s", importer.Printable(arg), importUsage)
 			}
 			rest = append(rest, arg)
 		}
@@ -93,7 +93,7 @@ func parseImport(args []string) (importFlags, error) {
 		f.file = rest[1]
 	}
 	if f.source != "ssh-config" && f.source != "known-hosts" {
-		return f, fmt.Errorf("import: unknown source %q\n%s", f.source, importUsage)
+		return f, fmt.Errorf("import: unknown source %q\n%s", importer.Printable(f.source), importUsage)
 	}
 	if f.noSSHConfig && f.source != "known-hosts" {
 		return f, errors.New("import: --no-ssh-config is for known-hosts")
@@ -214,8 +214,8 @@ func (a *app) runImport(f importFlags) error {
 		return errors.New("import: " + importer.Printable(err.Error()))
 	}
 	f.opts.UserConfig = user
-	items := importer.Plan(a.s, cands, f.opts)
-	if n := importer.Verify(a.s, items); n > 0 {
+	items, unchecked := importer.PlanVerified(a.s, cands, f.opts)
+	if n := unchecked; n > 0 {
 		notes = append(notes, fmt.Sprintf("%d not checked with ssh -G (no ssh, or a Match exec it would run)", n))
 	}
 	summary := map[string]int{}

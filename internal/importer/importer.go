@@ -39,6 +39,8 @@ type Candidate struct {
 	probe       []string
 	afterConfig string
 	noProbe     string
+	// sourceSlots are the settings the source gives the name at all.
+	sourceSlots map[string]bool
 }
 
 // Directives returns the settings to write.
@@ -75,7 +77,7 @@ func FromConfig(c *Config, trusted bool, user *Config) []Candidate {
 	for _, n := range c.Names() {
 		r := c.resolve(n.Name, trusted)
 		cand := finish(n.Name, n.Name, r.opts, n.From)
-		cand.Deferred = r.deferred
+		cand.Deferred, cand.sourceSlots = r.deferred, r.slots
 		cand.Trusted = trusted
 		if r.sendEnvDoubt != "" {
 			cand.Warnings = append(cand.Warnings, r.sendEnvDoubt)
@@ -100,6 +102,9 @@ func FromConfig(c *Config, trusted bool, user *Config) []Candidate {
 		}
 		if c.matchExec {
 			cand.noProbe = "Match exec in " + tilde(c.Path, c.home)
+		}
+		if cand.hasNameToken() {
+			cand.noProbe = "%n in a setting"
 		}
 		out = append(out, cand)
 	}
@@ -161,7 +166,7 @@ func FromKnownHosts(k *KnownHosts, user *Config, home string) []Candidate {
 			r.opts = append(r.opts, Option{DirectiveKV: sshconfig.DirectiveKV{Key: "Port", Value: e.Port}, From: from})
 		}
 		cand := finish(name, e.Host, r.opts, from)
-		cand.Deferred = r.deferred
+		cand.Deferred, cand.sourceSlots = r.deferred, r.slots
 		cand.Trusted = true
 		if r.sendEnvDoubt != "" {
 			cand.Warnings = append(cand.Warnings, r.sendEnvDoubt)
@@ -182,10 +187,24 @@ func FromKnownHosts(k *KnownHosts, user *Config, home string) []Candidate {
 		}
 		cand.probe = append(cand.probe, "--", e.Host)
 		cand.afterConfig = cfg
+		if cand.hasNameToken() {
+			cand.noProbe = "%n in a setting"
+		}
 		out = append(out, cand)
 	}
 	checkWithSSH(out)
 	return out
+}
+
+// hasNameToken reports %n (the name typed) in a setting: ssh -G shows it
+// as written, but it expands to another name once imported.
+func (c Candidate) hasNameToken() bool {
+	for _, o := range append(append([]Option{}, c.Options...), c.Deferred...) {
+		if strings.Contains(strings.ReplaceAll(o.Value, "%%", ""), "%n") {
+			return true
+		}
+	}
+	return false
 }
 
 func without(opts []Option, key string) []Option {
@@ -282,8 +301,11 @@ func jumpWarnings(c Candidate, src, user *Config) []string {
 			if h == "" || strings.EqualFold(h, "none") {
 				continue
 			}
-			if src.HasName(h) && !user.HasName(h) {
+			switch {
+			case src.HasName(h) && !user.HasName(h):
 				out = append(out, fmt.Sprintf("jump host %s is defined only in %s; ssh will not find it there when connecting", h, tilde(src.Path, src.home)))
+			case src.HasName(h) && user != src:
+				out = append(out, fmt.Sprintf("jump host %s is defined in %s and in ~/.ssh/config; ssh will use the latter", h, tilde(src.Path, src.home)))
 			}
 		}
 	}

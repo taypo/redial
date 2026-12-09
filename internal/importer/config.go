@@ -151,6 +151,12 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 			return
 		}
 		if strings.EqualFold(l.Key, "Include") {
+			// ssh expands tokens in Include paths, which redial does not:
+			// such a config is not shown to ssh, as it could reach files
+			// redial never read.
+			if strings.Contains(l.Value, "%") {
+				r.c.matchExec = true
+			}
 			r.include(l.Value, conds, inMatch, depth, at())
 			return
 		}
@@ -270,6 +276,8 @@ func (r *reader) include(value string, conds [][]string, inMatch bool, depth int
 			}
 			if err != nil {
 				r.c.Problems = append(r.c.Problems, fmt.Sprintf("%s: cannot use %s: %v", at, tilde(m, r.c.home), err))
+				// ssh would open it all the same (a FIFO would hang it).
+				r.c.matchExec = true
 				continue
 			}
 			r.file(m, data, conds, inMatch, depth+1)
@@ -398,6 +406,9 @@ type resolved struct {
 	// sendEnvDoubt says the variables sent may change; the check with
 	// ssh -G decides.
 	sendEnvDoubt string
+	// slots are the settings the config gives the name at all, carried
+	// or not.
+	slots map[string]bool
 }
 
 // resolve returns what ssh takes from this config for name: walking the
@@ -409,7 +420,7 @@ type resolved struct {
 // value of its own (ssh drops the repeats). SendEnv is carried so that the
 // variables sent stay the same, or reported when no way does.
 func (c *Config) resolve(name string, skipGlobal bool) resolved {
-	var r resolved
+	r := resolved{slots: map[string]bool{}}
 	var hits []entry
 	own := map[string]bool{} // keys that add up and have a value for this name
 	seen := map[string]bool{}
@@ -439,6 +450,7 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 			}
 		}
 		hits = append(hits, e)
+		r.slots[k] = true
 	}
 	for _, e := range c.entries {
 		if e.inMatch && mayMatch(e.matchHosts, name, hostName) {

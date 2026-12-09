@@ -233,3 +233,22 @@ func TestCopyIntoFolderKeepsRoute(t *testing.T) {
 		t.Fatalf("file:\n%s", got)
 	}
 }
+
+func TestEditAfterCancelledImportIsSaved(t *testing.T) {
+	m, _ := newModel(t, state.State{Selected: "home/mini"})
+	writeHome(t, m, "config", importConfig)
+	openImportFrom(t, m, false)
+	press(m, "enter") // confirmation: checks with ssh on a copy
+	if _, ok := m.overlay.(*confirmDialog); !ok {
+		t.Fatalf("overlay %T", m.overlay)
+	}
+	press(m, "n", "esc")
+	m.selectPath("home/mini")
+	press(m, "e")
+	f := m.overlay.(*hostForm)
+	f.inputs[2].SetValue("bob")
+	press(m, "enter")
+	if got := fileContent(t, m); !strings.Contains(got, "Host home/mini\n\tHostName 192.168.1.10\n\tUser bob\n") {
+		t.Fatalf("edit lost:\n%s", got)
+	}
+}

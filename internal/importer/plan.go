@@ -33,8 +33,9 @@ type Item struct {
 	// or the one ~/.ssh/config gives it; "" leaves it to ssh (the local
 	// login name).
 	User string
-	// Port is the port it connects to, worked out the same way.
-	Port string
+	// Port is the port it connects to, and Jump the ProxyJump it goes
+	// through, worked out the same way.
+	Port, Jump string
 	// folderOnly are settings (ssh -G names) the target folder gives the
 	// host where the source had none: they change on purpose.
 	folderOnly []string
@@ -49,7 +50,7 @@ func (it Item) Address() string {
 	if it.Port != "" && it.Port != "22" {
 		s += ":" + it.Port
 	}
-	if j := it.Get("ProxyJump"); j != "" && !strings.EqualFold(j, "none") {
+	if j := it.Jump; j != "" && !strings.EqualFold(j, "none") {
 		s += " via " + j
 	}
 	return s
@@ -135,7 +136,7 @@ func (it *Item) at(s *session.Sessions, path string, cfg *Config, base []Option)
 	}
 	it.folderOnly = nil
 	for _, d := range inherited {
-		if !hasSlot(it.Options, d.Key) && !hasSlot(it.Deferred, d.Key) {
+		if !hasSlot(it.Options, d.Key) && !hasSlot(it.Deferred, d.Key) && !it.sourceSlots[slot(d.Key)] {
 			k := strings.ToLower(d.Key)
 			if slot(k) == "proxy" {
 				it.folderOnly = append(it.folderOnly, "proxyjump", "proxycommand")
@@ -156,7 +157,19 @@ func (it *Item) at(s *session.Sessions, path string, cfg *Config, base []Option)
 		}
 		return ""
 	}
-	it.User, it.Port = effective("User"), effective("Port")
+	it.User, it.Port, it.Jump = effective("User"), normalPort(effective("Port")), effective("ProxyJump")
+}
+
+// normalPort writes a port as ssh reads it: a number without leading
+// zeros, or the service name ssh resolves (ssh is 22).
+func normalPort(p string) string {
+	if strings.EqualFold(p, "ssh") {
+		return "22"
+	}
+	if n, err := strconv.Atoi(p); err == nil {
+		return strconv.Itoa(n)
+	}
+	return p
 }
 
 // Plan decides, for each candidate, whether it is added and under which
@@ -330,7 +343,7 @@ func existingEndpoints(s *session.Sessions, cfg *Config) endpointSet {
 			if host == "" {
 				host = ch.Path()
 			}
-			out.add(host, get(opts, "Port"), get(opts, "User"), ch.Path())
+			out.add(host, normalPort(get(opts, "Port")), get(opts, "User"), ch.Path())
 		}
 	}
 	if s.Root != nil {
