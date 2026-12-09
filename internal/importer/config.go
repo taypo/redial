@@ -154,7 +154,9 @@ func (r *reader) file(path string, data []byte, outer [][]string, outerMatch boo
 			// ssh expands tokens in Include paths, which redial does not:
 			// such a config is not shown to ssh, as it could reach files
 			// redial never read.
-			if strings.Contains(l.Value, "%") {
+			// ~user/... is another user's home, which redial does not
+			// resolve either.
+			if strings.Contains(l.Value, "%") || strings.Contains(l.Value, "~") && !strings.Contains(l.Value, "~/") {
 				r.c.matchExec = true
 			}
 			r.include(l.Value, conds, inMatch, depth, at())
@@ -409,6 +411,9 @@ type resolved struct {
 	// slots are the settings the config gives the name at all, carried
 	// or not.
 	slots map[string]bool
+	// aliasToken is set when a setting for the name, carried or not, uses
+	// %n or %k, which expand to another name once imported.
+	aliasToken bool
 }
 
 // resolve returns what ssh takes from this config for name: walking the
@@ -451,6 +456,9 @@ func (c *Config) resolve(name string, skipGlobal bool) resolved {
 		}
 		hits = append(hits, e)
 		r.slots[k] = true
+		if v := strings.ReplaceAll(e.value, "%%", ""); strings.Contains(v, "%n") || strings.Contains(v, "%k") {
+			r.aliasToken = true
+		}
 	}
 	for _, e := range c.entries {
 		if e.inMatch && mayMatch(e.matchHosts, name, hostName) {

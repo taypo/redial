@@ -699,14 +699,11 @@ func TestUnknownOptions(t *testing.T) {
 	if want := []string{"a add", "b invalid", "c add"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("%q", got)
 	}
-	// UseKeychain is Apple's: where this ssh knows it, it is kept, after
-	// IgnoreUnknown so ssh reads that first; elsewhere it is left out, as
-	// the source ignores it.
+	// UseKeychain is Apple's, kept for some ssh only: left out on every
+	// platform, since the sessions file may be synced to another.
 	a := byName(FromConfig(c, true, c), "a")
 	want := []string{"HostName a", "IgnoreUnknown UseKeychain,Bogus*"}
-	if sshKnows("usekeychain") {
-		want = append(want, "UseKeychain yes")
-	} else if !strings.Contains(strings.Join(a.Warnings, " "), "UseKeychain left out") {
+	if !strings.Contains(strings.Join(a.Warnings, " "), "UseKeychain left out") {
 		t.Errorf("no warning: %q", a.Warnings)
 	}
 	if got := options(a); !reflect.DeepEqual(got, want) {
@@ -1058,5 +1055,40 @@ func TestPortsAndRouteAsSSHReadsThem(t *testing.T) {
 	items := Plan(loadSessions(t, ""), FromConfig(user, true, user), Options{Into: "imp", UserConfig: user})
 	if a := items[0].Address(); a != "192.0.2.2 via bastion" {
 		t.Errorf("address %q", a)
+	}
+}
+
+func TestRound5(t *testing.T) {
+	home := t.TempDir()
+	// %k and a %n that only Host * carries make the host unchecked.
+	for _, cfg := range []string{"Host app\n    HostName 192.0.2.1\n    IdentityFile ~/.ssh/keys/%k\n", "Host *\n    IdentityFile ~/.ssh/%n\nHost app\n    HostName 192.0.2.1\n"} {
+		c := loadConfig(t, home, cfg)
+		if cs := FromConfig(c, true, c); cs[0].noProbe == "" {
+			t.Errorf("%q: probed", cfg)
+		}
+	}
+	// ~user/ Includes are not resolved by redial: not shown to ssh.
+	c := loadConfig(t, home, "Include ~ops/.ssh/team.conf\nHost app\n")
+	if cs := FromConfig(c, true, c); cs[0].noProbe == "" {
+		t.Error("~ops include probed")
+	}
+	// A folder's IdentityFile in place of ssh's default keys is pointed out.
+	c = loadConfig(t, home, "Host app\n    HostName 192.0.2.1\n")
+	s := loadSessions(t, "Host team/*\n    IdentityFile ~/.ssh/team\n")
+	items := Plan(s, FromConfig(c, true, c), Options{Into: "team", UserConfig: c})
+	if !strings.Contains(strings.Join(items[0].Warnings, " "), "default") {
+		t.Errorf("warnings %q", items[0].Warnings)
+	}
+	// Rename works the warnings out once.
+	s = loadSessions(t, "Host team/app\n    HostName 192.0.2.99\n\nHost team/*\n    IdentityFile ~/.ssh/team\n")
+	items = Plan(s, FromConfig(c, true, c), Options{Into: "team", Rename: true, UserConfig: c})
+	if len(items[0].Warnings) != 1 {
+		t.Errorf("rename warnings %q", items[0].Warnings)
+	}
+	// A jump host the source sets through a pattern is pointed out.
+	src := write(t, filepath.Join(home, "team.conf"), "Host app\n    HostName 192.0.2.5\n    ProxyJump bastion-prod\nHost bastion-*\n    HostName gateway.internal\n")
+	sc, _ := LoadConfig(src, home)
+	if w := strings.Join(FromConfig(sc, false, nil)[0].Warnings, " "); !strings.Contains(w, "pattern") {
+		t.Errorf("jump warnings %q", w)
 	}
 }

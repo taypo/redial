@@ -103,8 +103,8 @@ func FromConfig(c *Config, trusted bool, user *Config) []Candidate {
 		if c.matchExec {
 			cand.noProbe = "Match exec in " + tilde(c.Path, c.home)
 		}
-		if cand.hasNameToken() {
-			cand.noProbe = "%n in a setting"
+		if r.aliasToken {
+			cand.noProbe = "%n or %k in a setting"
 		}
 		out = append(out, cand)
 	}
@@ -187,24 +187,13 @@ func FromKnownHosts(k *KnownHosts, user *Config, home string) []Candidate {
 		}
 		cand.probe = append(cand.probe, "--", e.Host)
 		cand.afterConfig = cfg
-		if cand.hasNameToken() {
-			cand.noProbe = "%n in a setting"
+		if r.aliasToken {
+			cand.noProbe = "%n or %k in a setting"
 		}
 		out = append(out, cand)
 	}
 	checkWithSSH(out)
 	return out
-}
-
-// hasNameToken reports %n (the name typed) in a setting: ssh -G shows it
-// as written, but it expands to another name once imported.
-func (c Candidate) hasNameToken() bool {
-	for _, o := range append(append([]Option{}, c.Options...), c.Deferred...) {
-		if strings.Contains(strings.ReplaceAll(o.Value, "%%", ""), "%n") {
-			return true
-		}
-	}
-	return false
 }
 
 func without(opts []Option, key string) []Option {
@@ -306,6 +295,8 @@ func jumpWarnings(c Candidate, src, user *Config) []string {
 				out = append(out, fmt.Sprintf("jump host %s is defined only in %s; ssh will not find it there when connecting", h, tilde(src.Path, src.home)))
 			case src.HasName(h) && user != src:
 				out = append(out, fmt.Sprintf("jump host %s is defined in %s and in ~/.ssh/config; ssh will use the latter", h, tilde(src.Path, src.home)))
+			case !src.HasName(h) && len(src.resolve(h, true).opts) > 0:
+				out = append(out, fmt.Sprintf("jump host %s gets settings from a pattern in %s; ssh will not use them when connecting", h, tilde(src.Path, src.home)))
 			}
 		}
 	}

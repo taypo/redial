@@ -17,31 +17,13 @@ import (
 	"github.com/taypo/redial/internal/sshconfig"
 )
 
-// sshKnows asks the ssh on this machine whether it knows key. Without ssh,
-// every key counts as known.
-var sshKnows = func() func(key string) bool {
-	var mu sync.Mutex
-	cache := map[string]bool{}
-	return func(key string) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		if v, ok := cache[key]; ok {
-			return v
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, "ssh", "-G", "-F", "none", "-o", key+"=x", "redial-import-check").CombinedOutput()
-		known := err == nil || !strings.Contains(strings.ToLower(string(out)), "bad configuration option")
-		cache[key] = known
-		return known
-	}
-}()
-
 // checkWithSSH has the ssh on this machine read each host's block as it
 // would be written, on its own: an option it does not know or a value it
 // refuses would stop ssh for every host once the sessions file is
-// included in ~/.ssh/config. Options the source tells ssh to ignore, and
-// this ssh does not know, are left out instead. A block redial would not
+// included in ~/.ssh/config. Options the source tells ssh to ignore are
+// left out: they are there for some other ssh (UseKeychain is Apple's),
+// and an ssh that does not know one would refuse the synced sessions
+// file before it reads the IgnoreUnknown above it. A block redial would not
 // write anyway (control characters, block keywords) is never shown to ssh.
 func checkWithSSH(cands []Candidate) {
 	for i := range cands {
@@ -57,8 +39,8 @@ func checkWithSSH(cands []Candidate) {
 		var kept []Option
 		for _, o := range c.Options {
 			k := strings.ToLower(o.Key)
-			if sshconfig.MatchList(pats, k) && !sshKnows(k) {
-				c.Warnings = append(c.Warnings, o.Key+" left out: this ssh does not know it, and the source ignores it")
+			if k != "ignoreunknown" && sshconfig.MatchList(pats, k) {
+				c.Warnings = append(c.Warnings, o.Key+" left out: the source keeps it for some ssh only (IgnoreUnknown)")
 				continue
 			}
 			kept = append(kept, o)

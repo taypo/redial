@@ -2,6 +2,7 @@ package importer
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -125,10 +126,10 @@ func (p *planner) free(path string) string {
 // at works out the item's settings at path from the candidate's own, base:
 // a value Host * decides for the host is written on it when a folder
 // default would overrule it.
-func (it *Item) at(s *session.Sessions, path string, cfg *Config, base []Option) {
+func (it *Item) at(s *session.Sessions, path string, cfg *Config, base Candidate) {
 	it.Path = path
 	inherited := inheritedAt(s, path)
-	it.Options = append([]Option(nil), base...)
+	it.Options = append([]Option(nil), base.Options...)
 	for _, d := range it.Deferred {
 		if hasSlot(inherited, d.Key) && !hasSlot(it.Options, d.Key) {
 			it.Options = append(it.Options, d)
@@ -158,6 +159,10 @@ func (it *Item) at(s *session.Sessions, path string, cfg *Config, base []Option)
 		return ""
 	}
 	it.User, it.Port, it.Jump = effective("User"), normalPort(effective("Port")), effective("ProxyJump")
+	it.Warnings = base.Warnings
+	if slices.Contains(it.folderOnly, "identityfile") || slices.Contains(it.folderOnly, "certificatefile") {
+		it.Warnings = append(slices.Clip(base.Warnings), "the folder's IdentityFile takes the place of the keys ssh tries by default")
+	}
 }
 
 // normalPort writes a port as ssh reads it: a number without leading
@@ -188,7 +193,7 @@ func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 		if into != "" {
 			path = into + "/" + c.Name
 		}
-		it.at(s, path, o.UserConfig, c.Options)
+		it.at(s, path, o.UserConfig, c)
 		switch {
 		case hasControl(it.Path) || controlValue(it.Options):
 			it.Action, it.Reason = Invalid, "holds a control character"
@@ -208,7 +213,7 @@ func Plan(s *session.Sessions, cands []Candidate, o Options) []Item {
 				case o.Rename && pl.free(it.Path) != "":
 					// The new name may sit under other wildcard blocks:
 					// work its settings out again.
-					it.at(s, pl.free(it.Path), o.UserConfig, c.Options)
+					it.at(s, pl.free(it.Path), o.UserConfig, c)
 				default:
 					it.Action, it.Existing = NameTaken, it.Path
 					it.Reason = why + "; use --rename or another --into"
