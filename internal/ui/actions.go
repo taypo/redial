@@ -442,7 +442,9 @@ func (m *Model) askLegacy(installs []legacy.Install) {
 		},
 		onNo: func(m *Model) {
 			done(m)
-			m.status, m.statusErr = "Kept the old redial; remove it later with: "+installs[0].Command(), false
+			// No pip command here: whether the script is really 0.x is
+			// only asked of pip when the user says yes.
+			m.status, m.statusErr = "Kept the old redial", false
 		},
 	}
 }

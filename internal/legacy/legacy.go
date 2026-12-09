@@ -76,14 +76,14 @@ func pythonOf(path string) []string {
 		if py == "" {
 			py = string(m[2])
 		}
-		if !strings.HasPrefix(filepath.Base(py), "python") {
+		if b := filepath.Base(py); !strings.HasPrefix(b, "python") && !strings.HasPrefix(b, "pypy") {
 			return nil
 		}
 		return []string{py}
 	}
 	line, _, _ := bytes.Cut(head[2:], []byte("\n"))
 	fields := strings.Fields(string(line))
-	if len(fields) == 0 || !strings.Contains(strings.Join(fields, " "), "python") {
+	if j := strings.Join(fields, " "); len(fields) == 0 || !strings.Contains(j, "python") && !strings.Contains(j, "pypy") {
 		return nil
 	}
 	return fields
@@ -106,6 +106,11 @@ func (i Install) owned() error {
 	out, err := exec.Command(i.Python[0], args...).Output()
 	if err != nil {
 		return fmt.Errorf("%w: pip show redial: %v", ErrNotOwned, err)
+	}
+	// Read again after asking pip: a launcher replaced meanwhile is not
+	// removed on the strength of the old one.
+	if py := pythonOf(i.Script); strings.Join(py, " ") != strings.Join(i.Python, " ") {
+		return fmt.Errorf("%w: %s changed", ErrNotOwned, i.Script)
 	}
 	version, location, files := parseShow(out)
 	if !strings.HasPrefix(version, "0.") {
@@ -153,7 +158,15 @@ func (i Install) Uninstall() ([]byte, error) {
 	return exec.Command(i.Python[0], args...).CombinedOutput()
 }
 
-// Command is the uninstall command, for showing to the user.
+// Command is the uninstall command, for showing to the user, quoted for a
+// shell where a path needs it.
 func (i Install) Command() string {
-	return strings.Join(append(append([]string{}, i.Python...), "-m", "pip", "uninstall", "-y", "redial"), " ")
+	var words []string
+	for _, w := range i.Python {
+		if strings.ContainsAny(w, " \t'\"$`\\") {
+			w = "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+		}
+		words = append(words, w)
+	}
+	return strings.Join(append(words, "-m", "pip", "uninstall", "-y", "redial"), " ")
 }

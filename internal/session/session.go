@@ -833,6 +833,14 @@ func (s *Sessions) ReplaceHost(n *Node, src *sshconfig.Block) (*Node, error) {
 	if src.Get("HostName") == "" {
 		return nil, errors.New("HostName is required")
 	}
+	if name != n.Path() {
+		// Hidden duplicates of the old name go along, as in EditHost.
+		for _, b := range s.blocksOf(n) {
+			if b != n.Block {
+				b.Rename(name)
+			}
+		}
+	}
 	s.File.ReplaceLines(n.Block, src)
 	s.rebuild()
 	return s.FindHost(name), nil

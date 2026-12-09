@@ -617,3 +617,14 @@ func TestRenameHostTakesDuplicates(t *testing.T) {
 		t.Fatalf("the old name came back:\n%s", saved(t, s))
 	}
 }
+
+func TestRawRenameTakesDuplicates(t *testing.T) {
+	s := load(t, "Host work/api\n\tHostName 192.0.2.1\n\nHost work/api\n\tHostName 192.0.2.9\n")
+	src := sshconfig.Parse([]byte("Host work/api-v2\n\tHostName 192.0.2.1\n"))
+	if _, err := s.ReplaceHost(s.Find("work/api"), src.Hosts()[0]); err != nil {
+		t.Fatal(err)
+	}
+	if s.Find("work/api") != nil {
+		t.Fatalf("the old name came back:\n%s", saved(t, s))
+	}
+}

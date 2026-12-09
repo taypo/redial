@@ -91,9 +91,21 @@ if env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTA
 	echo "FAIL: installed into a path under a file"
 	exit 1
 fi
+# So does a directory where the binary would go.
+mkdir -p "$tmp/dirdest/redial"
+if env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/dirdest" \
+	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" 2>/dev/null; then
+	echo "FAIL: installed over a directory"
+	exit 1
+fi
 for d in py "my venv" longpy; do
 	[ ! -e "$tmp/$d/called" ] || { echo "FAIL: removed redial 0.x before the install could work"; exit 1; }
 done
+
+# redial 0.9 from pip at the destination itself, which is not on PATH:
+# removed before the new binary takes its place.
+fake_python "$tmp/destpy" 0.9 ../bin/redial
+launcher "$tmp/bin" "$tmp/destpy/python3"
 
 env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/bin" \
 	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh"
@@ -102,6 +114,7 @@ env -i PATH="$sandbox_path" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_
 grep -q -- '-m pip uninstall -y redial' "$tmp/py/called" || { echo "FAIL: pip 0.9 not removed"; exit 1; }
 grep -q -- '-m pip uninstall -y redial' "$tmp/my venv/called" || { echo "FAIL: pip 0.9 behind a /bin/sh launcher not removed"; exit 1; }
 grep -q -- '-m pip uninstall -y redial' "$tmp/longpy/called" || { echo "FAIL: pip 0.9 behind a long-path launcher not removed"; exit 1; }
+grep -q -- '-m pip uninstall -y redial' "$tmp/destpy/called" || { echo "FAIL: pip 0.9 at the destination not removed"; exit 1; }
 [ ! -e "$tmp/newpy/called" ] || { echo "FAIL: uninstalled through a stale 0.x launcher where pip has 1.0"; exit 1; }
 [ -z "$(find "$tmp/bin" -name '.redial.new.*')" ] || { echo "FAIL: staged binary left behind"; exit 1; }
 

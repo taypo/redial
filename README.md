@@ -220,8 +220,11 @@ Mount the clone at the same path and point redial at it:
 
 ```sh
 docker run -it --rm -v ~/.config/redial:/root/.config/redial -v ~/.ssh:/root/.ssh:ro \
-  -v ~/.local/share/redial:$HOME/.local/share/redial -e XDG_DATA_HOME=$HOME/.local/share redial
+  -v "$HOME/.local/share/redial:$HOME/.local/share/redial" -e XDG_DATA_HOME="$HOME/.local/share" redial
 ```
+
+Run `redial sync` on the host itself: git in the container refuses a clone
+owned by another user.
 
 ## Platforms
 

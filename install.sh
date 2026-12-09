@@ -67,22 +67,28 @@ tar -xzf "$tmp/$archive" -C "$tmp" redial
 # and a noexec /tmp cannot stop it), and the final step is a rename.
 mkdir -p "$dir" || die "cannot create $dir"
 staged="$dir/.redial.new.$$"
-trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT INT TERM
+trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT
+trap 'exit 1' INT TERM
 { cp "$tmp/redial" "$staged" && chmod 0755 "$staged"; } || die "cannot write to $dir"
 "$staged" version >/dev/null 2>&1 || die "the $os/$arch build of $tag does not run on this system"
 
-# pip_managed FILE: whether a pip install of redial (any Python, a venv or
-# --user) lists FILE: pip keeps its record under ../lib next to the bin
-# directory. Nothing is run to find out.
+# pip_managed FILE: whether a pip install of redial (any Python, a venv,
+# --user, Debian's dist-packages) lists FILE: pip keeps its record under
+# ../lib next to the bin directory. Nothing is run to find out.
 pip_managed() {
 	for rec in "$(dirname "$1")"/../lib/python*/site-packages/redial-*.dist-info/RECORD \
+		"$(dirname "$1")"/../lib/python*/dist-packages/redial-*.dist-info/RECORD \
 		"$(dirname "$1")"/../lib/python/site-packages/redial-*.dist-info/RECORD; do
 		[ -f "$rec" ] && grep -q '/bin/redial,' "$rec" && return 0
 	done
 	return 1
 }
-# A redial another tool put at the destination stays that tool's.
-if [ -L "$dir/redial" ]; then
+# A redial another tool put at the destination stays that tool's, and
+# anything the final rename would fail on stops the install here, before
+# any cleanup.
+if [ -d "$dir/redial" ]; then
+	die "$dir/redial is a directory; move it away or set REDIAL_INSTALL_DIR"
+elif [ -L "$dir/redial" ]; then
 	die "$dir/redial is a link (from pipx, uv or another tool); upgrade it with that tool, or set REDIAL_INSTALL_DIR"
 elif [ -e "$dir/redial" ] && pip_managed "$dir/redial"; then
 	if ! grep -q 'from redial' "$dir/redial" 2>/dev/null; then
@@ -116,9 +122,12 @@ pip_owns() {
 # file of an installed 0.x is removed: a leftover one could belong to a
 # Python whose pip now has redial 1.x.
 if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
+	# The destination is looked at too, even when it is not on PATH. The
+	# list is built first: a literal ':' in the for list does not split.
+	dirs="$PATH:$dir"
 	oldifs=$IFS
 	IFS=:
-	for d in $PATH:$dir; do
+	for d in $dirs; do
 		IFS=$oldifs
 		f="$d/redial"
 		[ -f "$f" ] && [ -x "$f" ] || continue
@@ -130,7 +139,7 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 				# or is too long for #! (bare).
 				py=$(sed -n -e "2s/^'''exec' \"\(.*\)\" \"\$0\" \"\$@\"\$/\1/p" \
 					-e "2s/^'''exec' \([^ \"]*\) \"\$0\" \"\$@\"\$/\1/p" "$f")
-				case "${py##*/}" in python*) ;; *) continue ;; esac
+				case "${py##*/}" in python* | pypy*) ;; *) continue ;; esac
 				set -- "$py"
 				;;
 			'#!'*python*)
@@ -147,7 +156,7 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 		pip_owns "$f" || continue
 		say "removing redial 0.x (pip) at $f"
 		if ! "$@" -m pip uninstall -y redial >/dev/null 2>&1; then
-			say "could not remove it; run: $* -m pip uninstall -y redial"
+			say "could not remove it; run: $(printf "'%s' " "$@")-m pip uninstall -y redial"
 		fi
 	done
 	IFS=$oldifs

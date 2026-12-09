@@ -135,6 +135,9 @@ func TestFindAndUninstall(t *testing.T) {
 	if found[0].Command() != py+" -m pip uninstall -y redial" {
 		t.Fatalf("command %q", found[0].Command())
 	}
+	if got := found[4].Command(); got != "'"+spacePy+"' -m pip uninstall -y redial" {
+		t.Fatalf("command for a path with a space: %q", got)
+	}
 
 	// Checked again at the time: pip has 1.0 by then, or the launcher was
 	// replaced by a binary.
