@@ -107,6 +107,15 @@ pip_redial() {
 		while IFS= read -r rel; do printf '%s/%s\n' "$loc" "$rel"; done >"$tmp/pipfiles"
 	sed -n 's/^Version: //p' "$tmp/pipshow"
 }
+# quote WORD: WORD quoted for a shell.
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# install_binary: put the staged binary in place and check that it runs.
+install_binary() {
+	mv -f "$staged" "$dir/redial" || die "cannot install to $dir/redial"
+	v=$("$dir/redial" version 2>&1) || die "$dir/redial does not run: $v"
+	installed=1
+}
+
 # pip_owns FILE: whether FILE is one of the files in $tmp/pipfiles.
 pip_owns() {
 	while IFS= read -r p; do
@@ -116,9 +125,13 @@ pip_owns() {
 	return 1
 }
 
-# Remove redial 0.x, the Python version, before installing: pip may have put
-# its script at the very path the new binary goes to, and uninstalling it
-# afterwards would delete the new binary. Only a script that pip lists as a
+# The new binary goes in place first, so a failure there leaves any 0.x
+# working. Only when pip's 0.x script sits at the destination itself is it
+# removed first: uninstalling it afterwards would delete the new binary.
+installed=
+grep -q 'from redial' "$dir/redial" 2>/dev/null || install_binary
+
+# Remove redial 0.x, the Python version. Only a script that pip lists as a
 # file of an installed 0.x is removed: a leftover one could belong to a
 # Python whose pip now has redial 1.x.
 if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
@@ -127,6 +140,7 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 	dirs="$PATH:$dir"
 	oldifs=$IFS
 	IFS=:
+	set -f # a directory named like a pattern (venv[1]) is only itself
 	for d in $dirs; do
 		IFS=$oldifs
 		f="$d/redial"
@@ -142,7 +156,7 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 				case "${py##*/}" in python* | pypy*) ;; *) continue ;; esac
 				set -- "$py"
 				;;
-			'#!'*python*)
+			'#!'*python* | '#!'*pypy*)
 				# "/usr/bin/env python3" is split on purpose.
 				# shellcheck disable=SC2086
 				set -- ${first#\#!}
@@ -156,14 +170,16 @@ if [ "${REDIAL_KEEP_PIP:-}" != 1 ]; then
 		pip_owns "$f" || continue
 		say "removing redial 0.x (pip) at $f"
 		if ! "$@" -m pip uninstall -y redial >/dev/null 2>&1; then
-			say "could not remove it; run: $(printf "'%s' " "$@")-m pip uninstall -y redial"
+			cmd=
+			for w in "$@"; do cmd="$cmd$(quote "$w") "; done
+			say "could not remove it; run: ${cmd}-m pip uninstall -y redial"
 		fi
 	done
+	set +f
 	IFS=$oldifs
 fi
 
-mv -f "$staged" "$dir/redial" || die "cannot install to $dir/redial"
-v=$("$dir/redial" version 2>&1) || die "$dir/redial does not run: $v"
+[ -n "$installed" ] || install_binary
 say "installed $v to $dir/redial"
 
 case ":$PATH:" in

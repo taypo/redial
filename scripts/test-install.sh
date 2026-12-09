@@ -118,6 +118,15 @@ grep -q -- '-m pip uninstall -y redial' "$tmp/destpy/called" || { echo "FAIL: pi
 [ ! -e "$tmp/newpy/called" ] || { echo "FAIL: uninstalled through a stale 0.x launcher where pip has 1.0"; exit 1; }
 [ -z "$(find "$tmp/bin" -name '.redial.new.*')" ] || { echo "FAIL: staged binary left behind"; exit 1; }
 
+# A destination named like a glob is only itself: the 0.x in venv1 is not
+# the destination venv[1].
+fake_python "$tmp/globpy" 0.9 ../venv1/bin/redial
+launcher "$tmp/venv1/bin" "$tmp/globpy/python3"
+env -i PATH="$tmp/tools" HOME="$tmp/home" REDIAL_VERSION=$tag REDIAL_INSTALL_DIR="$tmp/venv[1]/bin" \
+	REDIAL_DOWNLOAD_BASE="http://127.0.0.1:$port" "$runner" "$root/install.sh" >/dev/null
+[ ! -e "$tmp/globpy/called" ] || { echo "FAIL: removed a 0.x matched by a glob-like destination"; exit 1; }
+[ -x "$tmp/venv[1]/bin/redial" ] || { echo "FAIL: not installed to a glob-like destination"; exit 1; }
+
 # A redial that pip (any Python: its record sits under ../lib) or a tool
 # like pipx (a link) put at the destination is left to them.
 mkdir -p "$tmp/prefix/bin" "$tmp/prefix/lib/python3.13/site-packages/redial-1.0.0.dist-info" "$tmp/linkbin"
